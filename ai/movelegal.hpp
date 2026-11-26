@@ -258,12 +258,12 @@ void test_gen() {
     ASSERT(test_gen2("1r1k1/1gs2/2r1p/1K1Sb/1GPB1 w - 42", 7,true));
     ASSERT(test_gen2("5/5/2k2/5/2K2 b PSGBR - 1", 27,true));
     ASSERT(test_gen2("2s1k/2b1g/rB3/P2S1/KG3 b Pr - 1",0,true));
-    ASSERT(test_gen2("2B2/1P3/2k2/5/2K2 b - 1", 1,true));
+    ASSERT(test_gen2("2B2/1P3/2k2/5/2K2 b - 1", 2,true));
     ASSERT(test_gen2("2S2/1P3/2k2/5/2K2 b - 1", 1,true));
-    ASSERT(test_gen2("2B2/1p3/2k2/5/2K2 b - 1", 2,true));
+    ASSERT(test_gen2("2B2/1p3/2k2/5/2K2 b - 1", 4,true));
     ASSERT(test_gen2("2S2/1p3/2k2/5/2K2 b - 1", 2,true));
     ASSERT(test_gen2("2k2/5/2G2/2R2/2K2 b - 1", 5,true));
-    ASSERT(test_gen2("2k2/5/2B2/2R2/2K2 b - 1", 8,true));
+    ASSERT(test_gen2("2k2/5/2B2/2R2/2K2 b - 1", 10,true));
     ASSERT(test_gen2("2k2/5/5/2G2/1KR2 b - 1", 4,true));
     ASSERT(test_gen2("2k2/5/5/2B2/1KR2 b - 1", 5,true));
     ASSERT(test_gen2("2k2/1P3/5/5/2K2 b - 1", 1,true));
@@ -279,7 +279,7 @@ void test_gen() {
     ASSERT(test_gen2("+SK2k/1G3/3+b1/RPp1+r/1Sg2 b b - 61",3));
     ASSERT(test_gen2("r1sg1/3k1/K3p/P2bR/1GS+b1 b - 11",1));
     ASSERT(test_gen2("1bsg1/3k1/4R/rSP2/K2B1 b Gp - 13",2));
-    ASSERT(test_gen2("rb1gk/1s2p/5/P3B/KGS1R b - 3",12));
+    ASSERT(test_gen2("rb1gk/1s2p/5/P3B/KGS1R b - 3",13));
     ASSERT(test_gen2(sfen::START_SFEN,14));
     ASSERT(test_gen2("4k/5/5/5/1P2K b P - 1",19));
     ASSERT(test_gen2("p3k/5/5/5/4K w p - 1",19));

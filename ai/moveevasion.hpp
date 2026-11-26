@@ -1,5 +1,6 @@
 #ifndef __MOVEEVASION_HPP__
 #define __MOVEEVASION_HPP__
+// 2026-11-25 v1: 飛車・角の回避手で「不成」も生成する（従来は成る手のみ。銀と同じ形に統一）
 
 #include "game.hpp"
 #include "movelist.hpp"
@@ -48,7 +49,8 @@ template<bool is_exists = false, bool add_drops> bool add_moves_to(game::Positio
                     case ROOK: {\
                         if (attack::pseudo_attack(cp,to-from) && !attack::is_pinned(from,me,pos)) {\
                             if (is_exists) { return true; }\
-                            ml.add(move(from,to,(sq_is_prom(to, me) || sq_is_prom(from, me))));\
+                            if ((sq_is_prom(to, me) || sq_is_prom(from, me))) { ml.add(move(from,to, true)); }\
+                            ml.add(move(from,to));\
                         }\
                         break;\
                     }\

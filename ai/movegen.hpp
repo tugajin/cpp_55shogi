@@ -1,5 +1,6 @@
 #ifndef __MOVEGEN_HPP__
 #define __MOVEGEN_HPP__
+// 2026-11-25 v1: 飛車・角が成りゾーンに出入りする手で「不成」も生成する（従来は成る手のみ）
 
 #include "game.hpp"
 #include "movelist.hpp"
@@ -143,13 +144,19 @@ template<bool is_exists = false, bool is_legal = false> bool pos_moves(const gam
                 if (is_legal && attack::is_discover(from,to,turn,pos)) { continue; }\
                 if (is_exists) { return true; }\
                 ASSERT2(to >= 0 && to < SQ_END, { Tee<<"error add_move_slider\n"; });\
-                ml.add(move(from,to,(sq_is_prom(to, turn) || sq_is_prom(from, turn))));\
+                if (sq_is_prom(to, turn) || sq_is_prom(from, turn)) {\
+                    ml.add(move(from,to,true));\
+                }\
+                ml.add(move(from,to));\
             }\
             if (attack::can_move(pos.square(to),move_flag)) {\
                 if (is_legal && attack::is_discover(from,to,turn,pos)) { continue; }\
                 if (is_exists) { return true; }\
                 ASSERT2(to >= 0 && to < SQ_END, { Tee<<"error add_move_slider2\n"; });\
-                ml.add(move(from,to,(sq_is_prom(to, turn) || sq_is_prom(from, turn))));\
+                if (sq_is_prom(to, turn) || sq_is_prom(from, turn)) {\
+                    ml.add(move(from,to,true));\
+                }\
+                ml.add(move(from,to));\
             }\
 }while(false)
 #define ADD_MOVE_SLIER(dir) do {\

@@ -1,5 +1,6 @@
 #ifndef __MOVECHECK_HPP__
 #define __MOVECHECK_HPP__
+// 2026-11-25 v1: 飛車・角の王手手で「不成」も生成する（従来は成る手のみ。不成・成りの両方で王手になるかを個別に判定）
 
 #include "game.hpp"
 #include "movelist.hpp"
@@ -185,8 +186,10 @@ void pos_check_moves(game::Position &pos, movelist::MoveList &ml) {
                 /*Tee<<"passed discover"<<std::endl;*/\
                 auto cp = pos.square(from);\
                 if ((sq_is_prom(to, turn) || sq_is_prom(from, turn))) {\
-                    cp = prom(cp);\
                     if (attack::slider_attack(to, opp_king_sq, cp, pos) || attack::is_discover(from,to,opp,pos)) {\
+                        ml.add(move(from,to));\
+                    }\
+                    if (attack::slider_attack(to, opp_king_sq, prom(cp), pos) || attack::is_discover(from,to,opp,pos)) {\
                         /*Tee<<"add"<<std::endl;*/\
                         ml.add(move(from,to, true));\
                     }\
@@ -205,8 +208,10 @@ void pos_check_moves(game::Position &pos, movelist::MoveList &ml) {
                 /*Tee<<"passed discover2"<<to<<std::endl;*/\
                 auto cp = pos.square(from);\
                 if ((sq_is_prom(to, turn) || sq_is_prom(from, turn))) {\
-                    cp = prom(cp);\
                     if (attack::slider_attack(to, opp_king_sq, cp, pos) || attack::is_discover(from,to,opp,pos)) {\
+                        ml.add(move(from,to));\
+                    }\
+                    if (attack::slider_attack(to, opp_king_sq, prom(cp), pos) || attack::is_discover(from,to,opp,pos)) {\
                         /*Tee<<"add3"<<std::endl;*/\
                         ml.add(move(from,to, true));\
                     }\
