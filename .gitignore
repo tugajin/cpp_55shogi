@@ -5,3 +5,10 @@ learn/data
 learn/count.json
 oracle/build
 *.dat
+*.json
+gmon.out
+*.tmp
+*.h5
+*.onnx
+venv
+*.data

@@ -283,7 +283,10 @@ inline constexpr File sq_file(const Square sq) {
 }
 
 inline Square invert_sq(const Square sq) {
-    return Square(46) - sq;
+    // 2026-11-26 修正: 旧コードは 46 - sq で、対角のマス (例: SQ_51=10 の
+    // 回転先は SQ_15=46) に届かず壁マスへずれていた。SQ_51=10 を基点に
+    // (file, rank) を共に反転させると 56 - sq が正しい。
+    return Square(56) - sq;
 }
 
 inline Square mirror_sq(const Square sq) {
@@ -632,7 +635,7 @@ inline constexpr int inc_to_dir(const Square inc) {
 void check_mode() {
 #if DEBUG
     Tee<<"debug mode\n";
-#elif NDEBUG
+#elif defined(NDEBUG)
     Tee<<"release mode\n";
 #else
     Tee<<"unknown mode\n";

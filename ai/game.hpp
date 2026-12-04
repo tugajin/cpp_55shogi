@@ -692,27 +692,31 @@ void Position::dump() const {
 }
 
 Position Position::mirror() const {
-    Position pos;
-    pos.turn_ = this->turn_;
-    pos.hand_[BLACK] = this->hand_[BLACK];
-    pos.hand_[WHITE] = this->hand_[WHITE];
+    // 2026-11-26 修正: 旧実装はデフォルト構築した Position の square_
+    // だけを書き換えており、piece_list / neighbor / exist_pawn が
+    // 構築されず壊れた局面を返していた (FIXME の二歩問題も同根)。
+    // 駒配列を作り直してコンストラクタ経由で再構築する。
+    ColorPiece pieces[SQUARE_SIZE];
+    REP(i, SQUARE_SIZE) {
+        pieces[i] = COLOR_EMPTY;
+    }
     for(auto *fp = SQUARE_INDEX; *fp != SQ_WALL; ++fp) {
         const auto msq = mirror_sq(*fp);
-        pos.square_[msq] = this->square_[*fp];
+        pieces[sq_to_index(msq)] = this->square_[*fp];
     }
-    pos.ply_ = 0;
-    pos.history_[0] = hash::hash_key(pos);
-    //FIXME 2歩のところがだめ
+    Hand hand[COLOR_SIZE] = { this->hand_[BLACK], this->hand_[WHITE] };
+    Position pos(pieces, hand, this->turn_);
     ASSERT(pos.is_ok());
     return pos;
 }
 
 Position Position::rotate() const {
-    Position pos;
-    pos.turn_ = change_turn(this->turn_);
-    pos.hand_[BLACK] = this->hand_[WHITE];
-    pos.hand_[WHITE] = this->hand_[BLACK];
-
+    // 2026-11-26 修正: mirror() と同じ理由でコンストラクタ経由の
+    // 再構築に変更。旧実装は壊れた局面 (空の盤) を返していた。
+    ColorPiece pieces[SQUARE_SIZE];
+    REP(i, SQUARE_SIZE) {
+        pieces[i] = COLOR_EMPTY;
+    }
     for(auto *fp = SQUARE_INDEX; *fp != SQ_WALL; ++fp) {
         const auto isq = invert_sq(*fp);
         auto cp = this->square_[*fp];
@@ -721,11 +725,10 @@ Position Position::rotate() const {
             const auto p = to_piece(cp);
             cp = color_piece(p, col);
         }
-        pos.square_[isq] = cp;
+        pieces[sq_to_index(isq)] = cp;
     }
-
-    pos.ply_ = 0;
-    pos.history_[0] = hash::hash_key(pos);  
+    Hand hand[COLOR_SIZE] = { this->hand_[WHITE], this->hand_[BLACK] };
+    Position pos(pieces, hand, change_turn(this->turn_));
     ASSERT(pos.is_ok());
     return pos;
 }

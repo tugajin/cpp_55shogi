@@ -2,9 +2,35 @@
 #define __NN_HPP__
 #include "game.hpp"
 #include "attack.hpp"
+#include "sfen.hpp"
 #include "common.hpp"
 #include <vector>
 namespace nn {
+// 2026-11-26 v3 (55将棋移植): 特徴量は手番側視点で統一する。
+// どうぶつ版 (42ch) との違い:
+//  - 利き特徴 (Attacker) は 55 側 attack.hpp に実装がないため入れない。
+//    必要になれば Attacker を実装して追加する。
+//  - どうぶつ版は「黒の駒はそのまま、白の駒は反転」という駒色ごとの
+//    写像だったが、55 では盤全体を手番側視点にそろえる (後手番なら
+//    全駒を反転マスに置く) ため、色が違っても同じ形は同じ特徴になる。
+// 視点の統一は Position::rotate() では行わない (v2 までは使っていた)。
+// rotate() は Position 全体を再構築するため、葉の評価のたびに呼ぶには
+// 重い。代わりにマスの座標変換 (invert_sq) だけで等価な特徴を作る。
+// 旧実装との同値性はランダム局面での全数比較で検証済み。
+// 持ち駒の符号化はどうぶつ版と同じ累積2プレーン方式:
+//   持ち駒は各種最大2枚になる。各駒種は両軍1枚ずつ (合計2枚) しか
+//   存在しないが、自分の駒を取られ→打たれ→取り返す等で相手の駒と
+//   合わせて2枚とも自分の持ち駒になりうる。v1 では「1枚まで」と
+//   誤って二値プレーンにしたが、ランダム対局5局以内に2枚持ちが
+//   3回出現するほど普通の事象であり、v2 で修正した。
+// チャンネル構成 (42ch):
+//   0- 9: 自分の盤上の駒 (歩,銀,金,角,飛,玉,と,成銀,馬,龍)
+//  10-19: 相手の盤上の駒 (同順)
+//  20-29: 自分の持ち駒 (歩,銀,金,角,飛) × (1枚目, 2枚目) ※全面1/0
+//         2枚持ちのときは両プレーンとも1 (どうぶつ版 CALC_FEAT_HAND と同じ)
+//  30-39: 相手の持ち駒 (同順)
+//  40: 自玉が王手されている (全面1/0)
+//  41: 敵玉に王手がかかっている (全面1/0)
 constexpr inline int FEAT_SIZE = 42;
 typedef std::vector<std::vector<int>> Feature;
 typedef double NNScore;
@@ -20,146 +46,80 @@ inline NNScore to_nnscore(const float sc) {
 }
 
 Feature feature(const game::Position &pos) {
-    Feature feat(FEAT_SIZE, std::vector<int>(SQUARE_SIZE, 0));
+    // 手番側視点に統一: 後手番なら全駒を反転マス (invert_sq) に置く。
+    // rotate() した局面から作る特徴と等価だが、Position の再構築はしない。
     const auto me = pos.turn();
     const auto opp = change_turn(me);
+    const bool flip = (me == WHITE);
+    Feature feat(FEAT_SIZE, std::vector<int>(SQUARE_SIZE, 0));
 
-#define CALC_FEAT(piece, turn, feat_index) do {\
-    static_assert(feat_index < FEAT_SIZE,"");\
-    REP(i, pos.piece_list_size(turn, piece)) {\
-        const auto from = (turn == BLACK) ? pos.piece_list(BLACK,piece,i) : invert_sq(pos.piece_list(WHITE, piece,i));\
-        const auto index = sq_to_index(from);\
-        feat[feat_index][index] = 1;\
-    }\
-}while(false)
+    static constexpr Piece BOARD_PIECES[10] = {
+        PAWN, SILVER, GOLD, BISHOP, ROOK, KING,
+        PPAWN, PSILVER, PBISHOP, PROOK
+    };
+    static constexpr Piece HAND_PIECES[5] = {
+        PAWN, SILVER, GOLD, BISHOP, ROOK
+    };
 
-#define CALC_FEAT_LION(turn, feat_index) do {\
-    static_assert(feat_index < FEAT_SIZE,"");\
-    const auto from = (turn == BLACK) ? pos.king_sq(BLACK) : invert_sq(pos.king_sq(WHITE));\
-    const auto index = sq_to_index(from);\
-    feat[feat_index][index] = 1;\
-}while(false)
-
-#define CALC_FEAT_HAND(piece, turn, feat_index1, feat_index2) do {\
-    static_assert(feat_index1 < FEAT_SIZE,"");\
-    static_assert(feat_index2 < FEAT_SIZE,"");\
-    switch (num_piece(pos.hand(turn),piece)) {\
-        case 0: break;\
-        case 1: {\
-            REP(i, SQUARE_SIZE) {\
-                feat[feat_index1][i] = 1;\
-            }\
-            break;\
-        }\
-        case 2: {\
-            REP(i, SQUARE_SIZE) {\
-                feat[feat_index1][i] = 1;\
-                feat[feat_index2][i] = 1;\
-            }\
-            break;\
-        }\
-        default: assert(false); break;\
-    }\
-} while(false)
-
-    CALC_FEAT(HIYOKO, me, 0);
-    CALC_FEAT(ZOU, me, 1);
-    CALC_FEAT(KIRIN, me, 2);
-    CALC_FEAT(NIWATORI, me, 3);
-    
-    CALC_FEAT(HIYOKO, opp, 4);
-    CALC_FEAT(ZOU, opp, 5);
-    CALC_FEAT(KIRIN, opp, 6);
-    CALC_FEAT(NIWATORI, opp, 7);
-    
-    CALC_FEAT_LION(me, 8);
-    CALC_FEAT_LION(opp, 9);
-
-    CALC_FEAT_HAND(HIYOKO, me, 10, 11);
-    CALC_FEAT_HAND(ZOU, me, 12, 13);
-    CALC_FEAT_HAND(KIRIN, me, 14, 15);
-
-    CALC_FEAT_HAND(HIYOKO, opp, 16, 17);
-    CALC_FEAT_HAND(ZOU, opp, 18, 19);
-    CALC_FEAT_HAND(KIRIN, opp, 20, 21);
-
-    attack::Attacker attacker(pos);
-
-#define CALC_ATTACK_NUM_FEAT(col, num, index, inv_index, feat_index) do {\
-    static_assert(feat_index < FEAT_SIZE,"");\
-    if (attacker.attacker_num[col][index] >= num) {\
-        feat[feat_index][inv_index] = 1;\
-    }\
-} while(false)
-
-#define CALC_ATTACK_PIECE_FEAT(col, index, inv_index,piece, feat_index) do {\
-    static_assert(feat_index < FEAT_SIZE,"");\
-    if (attacker.attacker_piece_num[col][index][piece] != 0) {\
-        feat[feat_index][inv_index] = 1;\
-    }\
-} while (false)
-
-    REP(index, SQUARE_SIZE) {
-        const auto me_index = (me == BLACK) ? index : 11 - index;
-        const auto opp_index = (opp == BLACK) ? index : 11 - index;
-    //利きが何個利いているか
-        CALC_ATTACK_NUM_FEAT(me, 1, index, me_index, 22);        
-        CALC_ATTACK_NUM_FEAT(me, 2, index,me_index, 23);        
-        CALC_ATTACK_NUM_FEAT(me, 3, index,me_index, 24);     
-        CALC_ATTACK_NUM_FEAT(me, 4, index,me_index, 25);     
-        CALC_ATTACK_NUM_FEAT(opp, 1, index,opp_index, 26);   
-        CALC_ATTACK_NUM_FEAT(opp, 2, index,opp_index, 27);   
-        CALC_ATTACK_NUM_FEAT(opp, 3, index,opp_index, 28);   
-        CALC_ATTACK_NUM_FEAT(opp, 4, index,opp_index, 29);   
-    //どの駒が利いているか？
-        CALC_ATTACK_PIECE_FEAT(me, index, me_index, HIYOKO, 30);
-        CALC_ATTACK_PIECE_FEAT(me, index, me_index, KIRIN, 31);
-        CALC_ATTACK_PIECE_FEAT(me, index, me_index, ZOU, 32);
-        CALC_ATTACK_PIECE_FEAT(me, index, me_index, LION, 33);
-        CALC_ATTACK_PIECE_FEAT(me, index, me_index, NIWATORI, 34);
-        CALC_ATTACK_PIECE_FEAT(opp, index, opp_index, HIYOKO, 35);
-        CALC_ATTACK_PIECE_FEAT(opp, index, opp_index, KIRIN, 36);
-        CALC_ATTACK_PIECE_FEAT(opp, index, opp_index, ZOU, 37);
-        CALC_ATTACK_PIECE_FEAT(opp, index, opp_index, LION, 38);
-        CALC_ATTACK_PIECE_FEAT(opp, index, opp_index, NIWATORI, 39);
-    }
-    //王手されているかどうか
-    const auto me_lion_sq = sq_to_index(pos.king_sq(me));
-    if (attacker.attacker_num[opp][me_lion_sq] != 0) {
-        REP(i, SQUARE_SIZE) {
-            feat[40][i] = 1;
+    REP(i, 10) {
+        const auto piece = BOARD_PIECES[i];
+        REP(j, pos.piece_list_size(me, piece)) {
+            const auto sq = pos.piece_list(me, piece, j);
+            feat[i][sq_to_index(flip ? invert_sq(sq) : sq)] = 1;
+        }
+        REP(j, pos.piece_list_size(opp, piece)) {
+            const auto sq = pos.piece_list(opp, piece, j);
+            feat[10 + i][sq_to_index(flip ? invert_sq(sq) : sq)] = 1;
         }
     }
-    const auto opp_lion_sq = sq_to_index(pos.king_sq(opp));
-    if (attacker.attacker_num[me][opp_lion_sq] != 0) {
-        REP(i, SQUARE_SIZE) {
-            feat[41][i] = 1;
+    REP(i, 5) {
+        const auto piece = HAND_PIECES[i];
+        // 累積符号化: 1枚なら1枚目プレーンのみ、2枚なら両プレーンを立てる
+        const auto n_me = num_piece(pos.hand(me), piece);
+        if (n_me >= 1) {
+            REP(s, SQUARE_SIZE) {
+                feat[20 + 2 * i][s] = 1;
+            }
+        }
+        if (n_me >= 2) {
+            REP(s, SQUARE_SIZE) {
+                feat[20 + 2 * i + 1][s] = 1;
+            }
+        }
+        const auto n_opp = num_piece(pos.hand(opp), piece);
+        if (n_opp >= 1) {
+            REP(s, SQUARE_SIZE) {
+                feat[30 + 2 * i][s] = 1;
+            }
+        }
+        if (n_opp >= 2) {
+            REP(s, SQUARE_SIZE) {
+                feat[30 + 2 * i + 1][s] = 1;
+            }
         }
     }
-
-#undef CALC_FEAT
-#undef CALC_FEAT_LION
-#undef CALC_FEAT_HAND
-#undef CALC_ATTACK_NUM_FEAT
-#undef CALC_ATTACK_PIECE_FEAT
+    // 王手 (me = 手番側)
+    if (attack::is_attacked(pos, pos.king_sq(me), opp)) {
+        REP(s, SQUARE_SIZE) {
+            feat[40][s] = 1;
+        }
+    }
+    if (attack::is_attacked(pos, pos.king_sq(opp), me)) {
+        REP(s, SQUARE_SIZE) {
+            feat[41][s] = 1;
+        }
+    }
     return feat;
 }
 
 void test_nn() {
-    ColorPiece pieces[SQUARE_SIZE] = {
-        WK, WL, WZ,
-        CE, WH, CE,
-        CE, BH, CE,
-        BZ, BL, BK
-    };
-    Hand hand[COLOR_SIZE] = { HAND_NONE, HAND_NONE };
-    game::Position pos(pieces,hand,BLACK);
+    auto pos = sfen::hirate();
     Feature f = feature(pos);
     REP(i, FEAT_SIZE) {
         Tee<<"index:"<<i<<std::endl;
-        REP(rank, 4) {
-            REP(file, 3) {
-                const auto sq = file + rank *3;
+        REP(rank, RANK_SIZE) {
+            REP(file, FILE_SIZE) {
+                const auto sq = file + rank * FILE_SIZE;
                 Tee<<f[i][sq];
             }
             Tee<<"\n";

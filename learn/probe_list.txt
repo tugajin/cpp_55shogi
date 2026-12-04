@@ -1,0 +1,20 @@
+rbsgk/4p/5/P4/KGSBR b - 1
+rbsgk/4p/5/PS3/KG1BR w - 2
+r1sgk/4p/3b1/PS3/KG1BR b - 3
+r1sgk/4R/3b1/PS3/KG1B1 w P - 4
+r1sg1/4k/3b1/PS3/KG1B1 b Pr - 5
+r1sg1/4k/1B1b1/PS3/KG3 w Pr - 6
+r1sg1/3k1/1B1b1/PS3/KG3 b Pr - 7
+r1sg1/3k1/1B1b1/PSP2/KG3 w r - 8
+r1sg1/3k1/1Brb1/PSP2/KG3 b - 9
+r1sg1/2Bk1/2rb1/PSP2/KG3 w - 10
+2sg1/2Bk1/2rb1/rSP2/KG3 b p - 11
+2sg1/3k1/2rb1/BSP2/KG3 w Rp - 12
+2sg1/3kb/2r2/BSP2/KG3 b Rp - 13
+2sg1/3kb/1Br2/1SP2/KG3 w Rp - 14
+2s2/2gkb/1Br2/1SP2/KG3 b Rp - 15
+2s2/1Rgkb/1Br2/1SP2/KG3 w p - 16
+5/1sgkb/1Br2/1SP2/KG3 b pr - 17
+5/1sgkb/1Br2/KSP2/1G3 w pr - 18
+5/1sgkb/1Br2/KSP1p/1G3 b r - 19
+5/1sBkb/2r2/KSP1p/1G3 w Gr - 20

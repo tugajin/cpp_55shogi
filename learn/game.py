@@ -1,7 +1,8 @@
+# 55将棋用ゲームラッパー (2026-11-26 v1)
+# どうぶつ版 game.py から移植。局面の同一性は完全ハッシュではなく
+# SFEN 文字列で扱う (55 の Zobrist は 32bit で逆引きもないため)。
 import gamelibs
 import random
-
-pos_dict = {}
 
 MOVE_NONE = gamelibs.Move.MOVE_NONE
 
@@ -20,6 +21,14 @@ class MoveList:
 class State:
     def __init__(self, pos = None):
         self.pos = gamelibs.hirate() if pos is None else pos
+    @classmethod
+    def from_sfen(cls, s):
+        return cls(gamelibs.from_sfen(s))
+    def sfen(self):
+        # gamelibs.out_sfen は "sfen " 接頭辞を付け、from_sfen はそれを
+        # 誤読するため、ここで取り除いた素の SFEN を返す
+        s = gamelibs.out_sfen(self.pos)
+        return s[5:] if s.startswith("sfen ") else s
     def turn(self):
         return self.pos.turn()
     def next(self, action):
@@ -27,6 +36,7 @@ class State:
     def __str__(self):
         return self.pos.__str__()
     def is_win(self):
+        # 55 の is_win は「王手をかけている」の意味 (終局ではない)
         return self.pos.is_win()
     def is_draw(self):
         return self.pos.is_draw()
@@ -34,7 +44,10 @@ class State:
         return self.pos.is_lose()
     def is_done(self):
         return self.pos.is_done()
+    def ply(self):
+        return self.pos.ply()
     def hash_key(self):
+        # 32bit Zobrist。重複の目安には使えるが同一性の保証はない
         return gamelibs.hash_key(self.pos)
     def legal_actions(self):
         ml = gamelibs.MoveList()
@@ -46,57 +59,36 @@ class State:
         return gamelibs.mate_search(self.pos, ply)
     def in_checked(self):
         return gamelibs.in_checked(self.pos)
-def from_hash(h):
-    return State(gamelibs.from_hash(h))
 
 def val_to_move(v):
     return gamelibs.val_to_move(v)
 
-def append_pos_dict(k):
-    if k in pos_dict:
-        num = pos_dict[k]
-        pos_dict[k] = num + 1
-    else:
-        pos_dict[k] = 1
-
-def reset_pos_dict():
-    pos_dict = {}
-
-def len_pos_dict():
-    return len(pos_dict)
-   
-def gen_pos_list():
-    history = []
-    # 状態の生成
-    for i in range(100000000000000000):
+def gen_sfen_list(num_positions, max_ply=60, seed=None):
+    """ランダム対局から局面 SFEN の集合を作る (probe 用リスト生成)。"""
+    rng = random.Random(seed)
+    seen = set()
+    out = []
+    while len(out) < num_positions:
         state = State()
-        print(f"\rtry:{i} num:{len_pos_dict()}",end="")
-        #ゲーム終了までのループ
-        while True:
-            if state.hash_key() not in pos_dict:
-                history.append([0])
-            append_pos_dict(state.hash_key())
-            # ゲーム終了時
-            if state.is_done():
-                break
-            if not state.in_checked():
-                action = state.mate_search(5)
-            else:
-                action = MOVE_NONE
-            if (action != MOVE_NONE):
-                m = action
-            else:
-                legal_actions = state.legal_actions()
-                if (len(legal_actions) == 0):
+        while not state.is_done():
+            s = state.sfen()
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+                if len(out) >= num_positions:
                     break
-                m = legal_actions[random.randint(0, len(legal_actions)-1)]
-            # 次の状態の取得
-            #print(state)
-            state = state.next(m)
-    print(f"history_len:{len(history)}")
-    #write_data(history)
+            if state.ply() >= max_ply:
+                break
+            actions = state.legal_actions()
+            if len(actions) == 0:
+                break
+            state = state.next(actions[rng.randrange(len(actions))])
+    return out
 
 if __name__ == "__main__":
-    #state = State()
-    #print(state)
-    gen_pos_list()
+    state = State()
+    print(state)
+    print(state.sfen())
+    print("legal:", len(state.legal_actions()))
+    f = state.feature()
+    print("feature channels:", len(f), "x", len(f[0]))

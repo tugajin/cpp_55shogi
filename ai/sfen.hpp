@@ -1,3 +1,6 @@
+#ifndef __SFEN_HPP__
+#define __SFEN_HPP__
+
 #include "game.hpp"
 
 namespace sfen {
@@ -152,3 +155,4 @@ void test_sfen() {
 }
 
 }
+#endif
