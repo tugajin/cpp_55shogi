@@ -20,6 +20,10 @@
 #include "matesearch.hpp"
 
 #define DEBUG_OUT 0
+// 2026-11-28 v2: 木学習 (B1) 実験のため USE_DESCENT を true に変更。
+// 探索木の全ノードをレコード化する (r は -99 のまま = 結果なし。
+// 学習側は train_network.py --tree で r 項をマスクして s のみを教師とする、
+// どうぶつ版 train_arm.py の木学習 arm と同じ方式)。
 static constexpr bool USE_DESCENT = true;
 
 namespace selfplay {
@@ -33,8 +37,9 @@ using json = nlohmann::json;
 //    学習レコードの "p" は SFEN、probe/dump の入力も SFEN リストにする。
 //  - 終局判定を UEC ルールに合わせる: 千日手は先手の負け (400手の
 //    打ち切り is_draw_short のみ引き分け)。王手の連続による千日手
-//    (永手でかける側が負けるケース) は Position が判定材料を持たない
-//    ため v1 では区別しない (= 一律先手負け)。
+//    (王手千日手) は、2026-12-06 の履歴リファクタ (Step 3) で
+//    Position の prev_ チェーンから判定できるようになり、かけた側の
+//    負けとして区別する (game_result_uec / gote_perpetual_check)。
 //  - ランダム開始局面は、駒のランダム配置ではなく平手からランダムに
 //    4〜20 手指した局面にする。
 //  - 共謀数 (CN) の分岐は持ってこない (実験ライン終了済み)。
@@ -106,6 +111,26 @@ private:
 
 class DescentSearcherLocal ;
 
+// 2026-12-06 追加 (履歴リファクタ Step 2): 対局の局面列の保持。
+// Position の prev_ チェーンは「next() を呼んだ局面が子の寿命より
+// 長生きすること」を要求するため、対局の進行は固定長配列のスロットに
+// 保持し、next() は常に格納済みスロットに対して呼ぶ。
+// 自己代入 (pos = pos.next(m)) は prev_ の自己ループになるため使わない。
+// ワーカーごとに 1 つ持つ (512 スロット × 約 3 KB ≒ 1.6 MB、ヒープ側)。
+struct GameLine {
+    static constexpr int MAX_PLY = 512;  // 400 手打ち切り + ランダム進行の余裕
+    game::Position slots[MAX_PLY];
+    int start = 0;  // 開始局面のスロット
+    int cur = 0;    // 現在のスロット
+    game::Position &current() { return this->slots[this->cur]; }
+    const game::Position &current() const { return this->slots[this->cur]; }
+    void reset() { this->start = 0; this->cur = 0; }
+    void advance(const Move move) {
+        this->slots[this->cur + 1] = this->slots[this->cur].next(move);
+        ++this->cur;
+    }
+};
+
 class SelfPlayWorker : public ubfm::UBFMSearcherGlobal {
 public:
 #if DEBUG_OUT
@@ -136,6 +161,8 @@ public:
     void search_descent(const uint32 simulation_num);
     void selfplay();
     ReplayBuffer replay_buffer;
+    // Step 2: 対局の進行を保持するライン (自己対局・対局で共用)。
+    GameLine game_line;
     // 対局（match）モードで相方のモデル用探索器。
     DescentSearcherLocal *match_partner = nullptr;
 private:
@@ -145,9 +172,9 @@ private:
     void probe_loop();
     void dump_loop();
     void match_loop();
-    // 対局1局分: start から両モデルが交互に指し、A 視点の結果
+    // 対局1局分: line の開始スロットから両モデルが交互に指し、A 視点の結果
     // （+1 = A の勝ち / 0 = 引き分け / -1 = B の勝ち）と最終手数を返す。
-    int play_match_game(const game::Position &start, const bool a_is_sente,
+    int play_match_game(GameLine &line, const bool a_is_sente,
                         int &ply_out);
     ubfm::Node *probe_search(game::Position &pos);
     ubfm::Node *choice_best_move_probe();
@@ -405,12 +432,17 @@ void execute_match(const int num_games, const int po_num);
 
 // ランダム開始局面: 平手からランダムに指して作る (どうぶつ版の
 // 駒ランダム配置の代替)。途中で終局した場合は作り直す。
-game::Position generate_random_position() {
+// Step 2: 進行は GameLine のスロットに書き込む (局面を戻り値で返すと
+// prev_ チェーンの親が一時オブジェクトになって宙に浮くため)。
+// 成功時は line.start == line.cur が開始局面のスロットになっている。
+void generate_random_position(GameLine &line) {
     while (1) {
-        auto pos = sfen::hirate();
+        line.reset();
+        line.slots[0] = sfen::hirate();
         const auto plies = 4 + my_rand(17);  // 4〜20 手
         auto failed = false;
         REP(i, plies) {
+            auto &pos = line.current();
             if (pos.is_lose() || pos.is_draw()) {
                 failed = true;
                 break;
@@ -421,22 +453,65 @@ game::Position generate_random_position() {
                 failed = true;
                 break;
             }
-            pos = pos.next(ml[my_rand(ml.len())]);
+            line.advance(ml[my_rand(ml.len())]);
         }
         if (failed) {
             continue;
         }
-        if (pos.is_lose() || pos.is_draw()) {
+        if (line.current().is_lose() || line.current().is_draw()) {
             continue;
         }
-        return pos;
+        line.start = line.cur;
+        return;
     }
+}
+
+// 千日手の周期区間で「後手が王手をかけ続けたか」を判定する
+// (2026-12-06 追加、履歴リファクタ Step 3)。
+// 成立局面から prev_ を辿り、3 回目の過去出現までの区間が周期。
+// 局面 A を作った手は A の手番の反対側の手であり、その手が王手
+// だったかどうかは attack::in_checked(A) と等しい (A で手番側が
+// 王手されている = 直前の手が王手)。
+// 戻り値: 後手の手が全て王手で、かつ先手の手に王手でないものが
+// ある場合に true (後手の王手千日手 → 後手の負け)。
+// 先手の手も全て王手の場合は false に倒す (実例未確認、計画 §3.4)。
+inline bool gote_perpetual_check(const game::Position &pos) {
+    const auto curr_key = pos.key();
+    auto occurrences = 0;
+    auto cycle_len = -1;
+    auto dist = 0;
+    for (const game::Position *p = &pos; p != nullptr; p = p->prev(), ++dist) {
+        if (dist >= 4 && (dist % 2 == 0) && p->key() == curr_key) {
+            if (++occurrences >= 3) {
+                cycle_len = dist;
+                break;
+            }
+        }
+    }
+    if (cycle_len < 0) {
+        return false;  // 千日手ではない (通常は到達しない)
+    }
+    auto gote_all_check = true;
+    auto sente_all_check = true;
+    dist = 0;
+    for (const game::Position *p = &pos; dist < cycle_len; p = p->prev(), ++dist) {
+        const bool check = attack::in_checked(*p);
+        if (p->turn() == BLACK) {
+            // p を作ったのは後手の手
+            gote_all_check = gote_all_check && check;
+        } else {
+            // p を作ったのは先手の手
+            sente_all_check = sente_all_check && check;
+        }
+    }
+    return gote_all_check && !sente_all_check;
 }
 
 // 終局判定 (UEC ルール): 戻り値は先手視点の結果
 // (+1 = 先手勝ち / 0 = 引き分け / -1 = 先手負け)、終局でなければ 99。
 // 詰み (手番側に合法手なし) を最優先し、次に 400 手打ち切り (引き分け)、
-// 最後に千日手 (先手負け) を判定する。
+// 最後に千日手を判定する。千日手は原則先手負けだが、後手が王手を
+// かけ続けた場合は後手の負け (王手千日手、Step 3 で区別を追加)。
 inline int game_result_uec(game::Position &pos) {
     if (pos.is_lose()) {
         return (pos.turn() == BLACK) ? -1 : 1;
@@ -445,9 +520,71 @@ inline int game_result_uec(game::Position &pos) {
         if (pos.is_draw_short()) {
             return 0;
         }
-        return -1;  // 千日手は先手負け
+        if (gote_perpetual_check(pos)) {
+            return 1;  // 後手の王手千日手は後手の負け
+        }
+        return -1;  // 先手の王手千日手・通常の千日手は先手負け
     }
     return 99;
+}
+
+// 2026-12-06 追加 (履歴リファクタ Step 3): 王手千日手の台本テスト。
+// (a) 後手の王手千日手 → +1、(b) 先手の王手千日手 → -1、
+// (c) 王手と非王手が混ざる周期 → -1 を確認する。
+// ASSERT に依存せず失敗時は理由を表示して終了する (test_draw と同じ方針)。
+void test_draw_uec() {
+    auto check = [](const bool cond, const char *what) {
+        if (!cond) {
+            Tee<<"test_draw_uec FAILED: "<<what<<std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+    };
+    // 台本: 開始 SFEN と 4 手周期を 3 周期指し、ply=8 では未成立 (99)、
+    // ply=12 で expect を返すことを確認する。
+    auto run_script = [&](const char *sfen_str_, const Move cycle[4],
+                          const int expect, const char *name) {
+        game::Position line[13];
+        line[0] = sfen::sfen(sfen_str_);
+        REP(p, 12) {
+            line[p + 1] = line[p].next(cycle[p % 4]);
+            if (p + 1 == 8) {
+                check(game_result_uec(line[p + 1]) == 99, name);
+            }
+        }
+        check(line[12].is_draw(), name);
+        check(game_result_uec(line[12]) == expect, name);
+    };
+    {
+        // (a) 後手飛 (3,1) が先手玉 (3,3) に王手をかけ続け、先手玉は
+        // (3,3)<->(2,3) を往復、後手飛は (3,1)<->(2,1) を往復する。
+        const Move cycle[4] = {
+            move(SQ_33, SQ_23), move(SQ_31, SQ_21),
+            move(SQ_23, SQ_33), move(SQ_21, SQ_31),
+        };
+        run_script("2r2/5/2K2/5/4k b - 1", cycle, 1,
+                   "gote perpetual check -> sente wins");
+    }
+    {
+        // (b) (a) の色替え: 先手飛 (3,5) が後手玉 (3,3) に王手を
+        // かけ続ける。先手の負け。
+        const Move cycle[4] = {
+            move(SQ_33, SQ_23), move(SQ_35, SQ_25),
+            move(SQ_23, SQ_33), move(SQ_25, SQ_35),
+        };
+        run_script("K4/5/2k2/5/2R2 w - 1", cycle, -1,
+                   "sente perpetual check -> sente loses");
+    }
+    {
+        // (c) 後手の手が王手 (飛 (1,1)->(3,1)) と非王手 ((3,1)->(1,1))
+        // の両方を含む周期。通常の千日手として先手負け。
+        const Move cycle[4] = {
+            move(SQ_33, SQ_23), move(SQ_31, SQ_11),
+            move(SQ_23, SQ_33), move(SQ_11, SQ_31),
+        };
+        run_script("2r2/5/2K2/5/4k b - 1", cycle, -1,
+                   "mixed cycle -> sente loses");
+    }
+    Tee<<"test_draw_uec: OK (gote perpetual +1 / sente perpetual -1 / mixed -1)\n";
 }
 
 // 実行時の探索パラメータを1行で標準出力する（Tee 経由で log.log にも残る）。
@@ -479,7 +616,7 @@ void print_search_params(const int num) {
        <<" mated_depth=4"        // 同 mated_search(pos, 4)
        <<" feat_size="<<nn::FEAT_SIZE
        <<" score_win=0.9999-ply/2000"
-       <<" draw_rule=rep:sente_lose,ply400:draw"
+       <<" draw_rule=rep:sente_lose,perp:checker_lose,ply400:draw"
        <<"\n";
 }
 
@@ -814,27 +951,30 @@ void DescentSearcherLocal::match_loop() {
         if (pair >= g_match_pairs) {
             break;
         }
-        game::Position start;
+        auto &line = this->game_line;
         if (pair % 2 == 0) {
-            start = sfen::hirate();
+            line.reset();
+            line.slots[0] = sfen::hirate();
         } else {
-            start = generate_random_position();
+            generate_random_position(line);
         }
-        const auto start_sfen = sfen_str(start);
+        const auto start_sfen = sfen_str(line.slots[line.start]);
         REP(swap, 2) {
             const bool a_is_sente = (swap == 0);
             auto ply = 0;
-            const auto result = this->play_match_game(start, a_is_sente, ply);
+            const auto result = this->play_match_game(line, a_is_sente, ply);
             g_match_info.add(pair, start_sfen, a_is_sente, result, ply);
         }
     }
 }
 
-int DescentSearcherLocal::play_match_game(const game::Position &start,
+int DescentSearcherLocal::play_match_game(GameLine &line,
                                           const bool a_is_sente,
                                           int &ply_out) {
-    auto pos = start;
+    // ペアの 2 局目は開始スロットから再生する (進行スロットは上書きされる)。
+    line.cur = line.start;
     while (true) {
+        auto &pos = line.current();
         const auto result_sente = game_result_uec(pos);
         if (result_sente != 99) {
             ply_out = pos.ply();
@@ -857,7 +997,10 @@ int DescentSearcherLocal::play_match_game(const game::Position &start,
             ply_out = pos.ply();
             return 0;
         }
-        pos = child->pos;
+        // Step 2: 木から局面を取り出さない (木は手ごとに破棄され、
+        // child->pos の prev_ チェーンが宙に浮く)。選ばれた手を
+        // ライン側で進めることで同じ局面が正しいチェーン付きで得られる。
+        line.advance(child->parent_move);
     }
 }
 
@@ -883,7 +1026,7 @@ void execute_match(const int num_games, const int po_num) {
        <<" epsilon=0"
        <<" batch_predict=0"
        <<" start=hirate/random alternating by pair, shared within pair"
-       <<" draw_rule=rep:sente_lose,ply400:draw"
+       <<" draw_rule=rep:sente_lose,perp:checker_lose,ply400:draw"
        <<"\n";
 
     REP(i, SelfPlayWorker::NUM) {
@@ -1337,17 +1480,19 @@ void DescentSearcherLocal::choice_best_move_greedy() {
 void DescentSearcherLocal::selfplay() {
     Tee<<"start selfplay\n";
     for(auto i = 0; !g_selfplay_info.is_end() ; i++) {
-        game::Position pos;
+        auto &line = this->game_line;
         if (rand_double() < 0.5) {
-            pos = generate_random_position();
+            generate_random_position(line);
         } else {
-            pos = sfen::hirate();
+            line.reset();
+            line.slots[0] = sfen::hirate();
         }
         this->replay_buffer.open();
         // 開始局面の手番を固定する。overwrite_result は最初のレコードの
         // 手番視点の結果を要求するため、終局時にここで変換する。
-        const bool start_sente_turn = (pos.turn() == BLACK);
+        const bool start_sente_turn = (line.current().turn() == BLACK);
         while(true) {
+            auto &pos = line.current();
 #if DEBUG_OUT
             Tee<<"自己対局("<<this->thread_id<<")："<<i<<":"<<pos.ply()<<std::endl;
             Tee<<pos<<std::endl;
@@ -1368,7 +1513,7 @@ void DescentSearcherLocal::selfplay() {
 
             auto best_move = execute_descent(pos);
 
-            pos = pos.next(best_move);
+            line.advance(best_move);
         }
         // 進捗表示は SelfPlayInfo::inc() 側 (PROGRESS 行) に一本化した
     }

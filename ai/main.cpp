@@ -119,6 +119,8 @@ int main(int argc, char **argv){
     attack::init();
     hash::init();
     if (mode == "test") {
+        game::test_draw();
+        selfplay::test_draw_uec();
         gen::test_gen();
         mate::test_mate();
         attack::test_attack();

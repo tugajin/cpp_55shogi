@@ -575,8 +575,8 @@ inline void test_attack() {
         ASSERT(!attack::is_attacked(pos,SQ_34,WHITE));
     }
     {
-        auto pos = sfen::hirate();
-        pos = pos.next(move(SQ_15,SQ_12));
+        auto pos0 = sfen::hirate();
+        auto pos = pos0.next(move(SQ_15,SQ_12));
         Tee<<pos<<std::endl;
         ASSERT(attack::is_attacked(pos,SQ_22,BLACK));
     }

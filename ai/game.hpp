@@ -206,18 +206,41 @@ class Position {
 public:
     Position() {}
     Position(const ColorPiece pieces[], const Hand hand[], const Color turn);
+    // 2026-12-06 追加 (履歴リファクタ Step 2): 自己代入ガード。
+    // x = x.next(m) と書くと、子の prev_ が代入先自身を指す自己
+    // ループになってチェーンが壊れる。これを DEBUG ビルドの間
+    // だけ ASSERT で検出する (通常ビルドでは ASSERT が消える
+    // ため速度への影響はない)。コピー本体はコピーコンストラクタ
+    // による再構築とし、暗黙のコピー代入と等価に保つ。
+    Position &operator=(const Position &rhs) {
+        ASSERT(rhs.prev_ != this);
+        if (this != &rhs) {
+            this->~Position();
+            new (this) Position(rhs);
+        }
+        return *this;
+    }
     void init_pos();
     bool is_lose();
     bool is_win() const;
-    bool is_draw(int max_num = 4) const {
+    // 2026-12-06 修正 (履歴リファクタ Step 0): 既定値を 4 → 3。
+    // num は「過去の出現回数」なので、3 で同一局面の 4 回目の出現 =
+    // UEC ルールの千日手成立点に一致する。旧値 4 は 5 回目の出現まで
+    // 発火せず、判定が 1 周期遅れていた (デスクレビュー 2026-11-28)。
+    bool is_draw(int max_num = 3) const {
         if (this->ply_ >= 400) {
             return true;
         }
-        const auto curr_key = this->history_[this->ply_];
+        // Step 1 (2026-12-06): prev_ チェーンを辿る形に書き換え。
+        // キーは手番を含むため奇数距離の局面は一致し得ず、比較は
+        // 旧配列版と同じ偶数距離 (4 以上) に実質一致する。将棋では
+        // 取った駒が打ちで戻るため、不可逆手で走査を打ち切らず
+        // チェーンの先頭まで辿る (Senpai の p_rep 打ち切りは持ち込まない)。
+        const auto curr_key = this->key_;
         auto num = 0;
-        for (auto ply = this->ply_ - 4; ply >= 0; ply -= 2) {
-            const auto prev_key = this->history_[ply];
-            if (curr_key == prev_key) {
+        auto dist = 1;
+        for (const Position *p = this->prev_; p != nullptr; p = p->prev_, ++dist) {
+            if (dist >= 4 && p->key_ == curr_key) {
                 if ((++num) >= max_num) {
                     return true;
                 }
@@ -268,11 +291,13 @@ public:
 	}
     Position next(const Move action) const;
     void dump() const;
-    Key history() const {
-        return this->history_[this->ply_];
+    // Step 1 (2026-12-06): history() アクセサは廃止した
+    // (history(ply) の参照はコメントアウトされた 1 件のみだった)。
+    Key key() const {
+        return this->key_;
     }
-    Key history(const int ply) const {
-        return this->history_[ply];
+    const Position *prev() const {
+        return this->prev_;
     }
     int ply() const {
         return this->ply_;
@@ -320,7 +345,11 @@ private:
     int piece_list_size_[COLOR_SIZE][PIECE_END];//piece_listのどこまで使ったか？
     bool exist_pawn_[COLOR_SIZE][FILE_SIZE];//2歩用の配列
     Hand hand_[COLOR_SIZE];
-    Key history_[1024];
+    // Step 1 (2026-12-06): history_[1024] を廃止し Senpai 形式に置換。
+    // key_ は自局面のハッシュキー (旧 history_[ply_])、prev_ は 1 手前の
+    // 局面へのポインタ (開始局面・SFEN 読込局面では nullptr)。
+    Key key_ = 0;
+    const Position *prev_ = nullptr;
     Neighbor neighbor_;
     
     int ply_;
@@ -344,9 +373,6 @@ Position::Position(const ColorPiece pieces[], const Hand hand[], const Color tur
             this->exist_pawn_[col][file] = false;
         }
     }
-    REP(i, 1024) {
-        this->history_[i] = 0;
-    }
     this->ply_ = 0;
     REP(i, SQUARE_SIZE) {
         if (pieces[i] != COLOR_EMPTY) {
@@ -359,7 +385,7 @@ Position::Position(const ColorPiece pieces[], const Hand hand[], const Color tur
     this->hand_[BLACK] = hand[BLACK];
     this->hand_[WHITE] = hand[WHITE];
     this->turn_ = turn;
-    this->history_[this->ply_] = hash::hash_key(*this);
+    this->key_ = hash::hash_key(*this);
     ASSERT2(this->is_ok(),{
         Tee<<*this<<std::endl;
         this->dump();
@@ -415,7 +441,7 @@ void Position::remove_piece(const Square sq, const ColorPiece color_piece) {
 }
 
 std::string Position::str() const {
-    std::string ret = "手番:" + color_str(this->turn()) + " hash:" + to_string(this->history_[this->ply_]) + " ply:" + to_string(this->ply_) + "\n";
+    std::string ret = "手番:" + color_str(this->turn()) + " hash:" + to_string(this->key_) + " ply:" + to_string(this->ply_) + "\n";
     ret += sfen::out_sfen(*this)+"\n";
     ret += "後手:" + hand_str(this->hand_[WHITE]) + "\n";
     for(auto *p = SQUARE_INDEX; *p != SQ_WALL; ++p) {
@@ -617,7 +643,8 @@ Position Position::next(const Move action) const {
     }
     ++next_pos.ply_;
     next_pos.turn_ = change_turn(turn);
-    next_pos.history_[next_pos.ply_] = hash::hash_key(next_pos);
+    next_pos.key_ = hash::hash_key(next_pos);
+    next_pos.prev_ = this;
     ASSERT2(next_pos.is_ok(),{
         //Tee<<"prev\n";
         //Tee<<*this<<std::endl;
@@ -1099,6 +1126,67 @@ void test_common() {
     ASSERT(inc_to_dir(INC_RIGHT) == 6);
     ASSERT(inc_to_dir(INC_RIGHTUP) == 7);
 #endif
+}
+
+// 2026-12-06 追加 (履歴リファクタ Step 0): 千日手の成立タイミングを
+// 固定する単体テスト。4 手周期の往復 (先手飛 (1,5)<->(2,5)、
+// 後手玉 (3,1)<->(3,2)、王手なし) で開始局面を繰り返し、
+// 2 回目・3 回目の出現では不成立、4 回目の出現 (ply=12) で
+// is_draw() が成立することを確認する。修正前の既定値 (max_num=4)
+// では ply=12 でも不成立となり、このテストは失敗する。
+// ASSERT マクロに依存せず、失敗時は理由を表示して終了する
+// (ビルド種別によらずゲートとして機能させるため)。
+// 局面は配列 line[] に保持し next() を格納済み要素に対して呼ぶ
+// (Step 2 以降の GameLine と同じ保持規律)。
+void test_draw() {
+    auto check = [](const bool cond, const char *what) {
+        if (!cond) {
+            Tee<<"test_draw FAILED: "<<what<<std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+    };
+    ColorPiece pieces[SQUARE_SIZE];
+    REP(i, SQUARE_SIZE) { pieces[i] = COLOR_EMPTY; }
+    pieces[sq_to_index(SQ_55)] = BLACK_KING;
+    pieces[sq_to_index(SQ_15)] = BLACK_ROOK;
+    pieces[sq_to_index(SQ_31)] = WHITE_KING;
+    Hand hands[COLOR_SIZE] = { HAND_NONE, HAND_NONE };
+    Position line[13];
+    line[0] = Position(pieces, hands, BLACK);
+    check(line[0].square(SQ_55) == BLACK_KING, "setup: sente king at (5,5)");
+    check(line[0].square(SQ_15) == BLACK_ROOK, "setup: sente rook at (1,5)");
+    check(line[0].square(SQ_31) == WHITE_KING, "setup: gote king at (3,1)");
+    check(line[0].ply() == 0, "setup: ply 0");
+    check(!line[0].is_draw(), "start position is not a draw");
+    const auto start_key = line[0].key();
+    const Move cycle[4] = {
+        move(SQ_15, SQ_25), move(SQ_31, SQ_32),
+        move(SQ_25, SQ_15), move(SQ_32, SQ_31),
+    };
+    REP(p, 12) {
+        line[p + 1] = line[p].next(cycle[p % 4]);
+        check(line[p + 1].ply() == p + 1, "ply advances by 1");
+        if ((p + 1) % 4 == 0) {
+            check(line[p + 1].key() == start_key,
+                  "position returns to start every 4 plies");
+            if (p + 1 < 12) {
+                check(!line[p + 1].is_draw(),
+                      "no draw at 2nd/3rd occurrence");
+            }
+        }
+    }
+    check(line[12].is_draw(), "draw at 4th occurrence (ply=12)");
+    // Step 1 追加: prev_ チェーンを辿ると ply 回で開始局面に到達する。
+    const Position *wp = &line[12];
+    auto steps = 0;
+    while (wp->prev() != nullptr) {
+        wp = wp->prev();
+        ++steps;
+    }
+    check(steps == 12, "chain: 12 steps back to the start");
+    check(wp == &line[0], "chain: root of the walk is line[0]");
+    check(line[0].prev() == nullptr, "chain: start position has no prev");
+    Tee<<"test_draw: OK (repetition fires at 4th occurrence, ply=12)\n";
 }
 }
 bool move_is_ok(const Move m, const game::Position &pos) {

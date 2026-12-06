@@ -292,8 +292,14 @@ void test_gen3() {
     uint64 draw_num = 0;
     REP(i, 999999999999) {
         Tee<<i<<":"<<key_dict.size()<<" mate:"<<mate_num<<" draw:"<<draw_num<<"\r";
-        auto pos = sfen::hirate();
+        // Step 2: 進行はスロット配列に保持する (自己代入 pos = pos.next(mv)
+        // は prev_ の自己ループになる)。400 手で is_draw が発火して
+        // 終わるため 512 スロットで足りる。
+        game::Position line[512];
+        line[0] = sfen::hirate();
+        auto cur = 0;
         while(true) {
+            auto &pos = line[cur];
             //Tee<<pos<<std::endl;
             ASSERT2(pos.is_ok(),{
                 Tee<<pos<<std::endl;
@@ -326,7 +332,8 @@ void test_gen3() {
             }
             auto mv = ml[my_rand(ml.len())];
             //Tee<<move_str(mv)<<std::endl;
-            pos = pos.next(mv);
+            line[cur + 1] = pos.next(mv);
+            ++cur;
         }
     }
 #endif

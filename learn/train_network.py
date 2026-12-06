@@ -1,11 +1,10 @@
-# 最小の学習スクリプト (55将棋用, 2026-11-26 v1 / 2026-11-28 v2 / 2026-11-29 v3 / 2026-11-29 v4)
+# 最小の学習スクリプト (55将棋用, 2026-11-26 v1 / 2026-11-28 v2 / 2026-11-29 v3 / 2026-11-29 v4 / 2026-12-04 v5 / 2026-12-05 v6)
 # data/selfplay_*.json のレコード {p: SFEN, s: 探索値, r: 結果, d: 深さ(任意)}
 # を読み、どうぶつ版 train_arm.py と同じ損失
 #   loss = lam * Σ(out - s)^2 + (1 - lam) * Σ(mask * (out - r)^2)
 # で SingleNet を学習し、model/best_single.h5 と best_single.onnx を出す。
 # 既定では引き分け局のレコード (r == 0) を除外する (どうぶつ側の
 # 運用方針と同じ)。--include-drawn で含められる。
-# 実験用の本格的なハーネス (シード管理・世代管理) は別途用意すること。
 #
 # v2 の変更点 (木学習対応):
 #   --tree を付けると r == -99 (結果なし) のレコードを除外せずに読み、
@@ -28,11 +27,32 @@
 #   分かりきった局面を少量だけ保持して忘却を防げるかを見るための実験用。
 #   抽出は --seed で決定的に行う。
 #
+# v5 の変更点 (再現性と学習量の統一):
+#   --seed を学習全体のシードに拡張した。Python random / NumPy /
+#   PyTorch / CUDA の乱数と DataLoader のシャッフルを --seed で固定
+#   する (v4 までは抽出専用で、初期重みと学習順序は実行ごとに変わって
+#   いた)。アンカー抽出・間引きは従来どおり seed 由来の専用 Random を
+#   使うので、抽出結果は v4 と変わらない。
+#   --max-steps N を追加: エポック数ではなく最適化ステップ数で学習を
+#   打ち切れる。データ件数の異なる条件同士で学習量 (更新回数) を
+#   厳密に揃えるためのもの。未指定なら従来どおりエポック数が支配する。
+#   なお CUDA の一部の演算はシードを固定してもビット単位では
+#   非決定的なことがある (完全な再現までは保証しない)。
+#
+# v6 の変更点 (値フィルタ, 値フィルタ実験用):
+#   --max-abs-s X を追加: |s| >= X のレコードを学習対象から外す
+#   (境界は含まない: 残るのは |s| < X のレコードだけ)。深さ制限とは
+#   独立に効くので、--max-depth と併用すれば「深さ≤1 かつ |s|<X」、
+#   深さ制限なしで使えば「全深さ かつ |s|<X」になる。値フィルタで
+#   外れたレコードはアンカー候補にも入れない (決着局面を混ぜ戻さ
+#   ないため)。外れた件数は読み込み時に dropped by max-abs-s と
+#   して表示する。未指定なら v5 と同じ読み込み結果になる。
+#
 # 使い方:
 #   python3 train_network.py [--epochs 20] [--lam 0.5] [--init model/best_single.h5]
 #                            [--blocks 3] [--channels 192] [--batch-size 256]
 #                            [--max-depth N] [--data-glob 'data/selfplay_*.json']
-#                            [--tree]
+#                            [--tree] [--seed 0] [--max-steps N]
 import argparse
 import glob
 import json
@@ -49,9 +69,19 @@ from game import State
 from single_network import DN_INPUT_SHAPE, SingleNet
 
 
-def load_records(pattern, include_drawn, max_depth, tree, anchor_min_abs_s=0.99):
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def load_records(pattern, include_drawn, max_depth, tree, anchor_min_abs_s=0.99,
+                 max_abs_s=None):
     records = []
     anchor_pool = []
+    n_value_dropped = 0
     for path in sorted(glob.glob(pattern)):
         with open(path) as f:
             data = json.load(f)
@@ -60,6 +90,11 @@ def load_records(pattern, include_drawn, max_depth, tree, anchor_min_abs_s=0.99)
             if r == -99 and not tree:
                 continue
             if not include_drawn and r == 0:
+                continue
+            # 値フィルタ: |s| >= max_abs_s は決着側として丸ごと外す
+            # (アンカー候補にも入れない)
+            if max_abs_s is not None and abs(float(rec["s"])) >= max_abs_s:
+                n_value_dropped += 1
                 continue
             # r_mask: 結果なし (r == -99) のレコードでは r 項を使わない
             r_mask = 0.0 if r == -99 else 1.0
@@ -71,7 +106,7 @@ def load_records(pattern, include_drawn, max_depth, tree, anchor_min_abs_s=0.99)
                     anchor_pool.append(row)
                 continue
             records.append(row)
-    return records, anchor_pool
+    return records, anchor_pool, n_value_dropped
 
 
 class SfenDataset(Dataset):
@@ -104,23 +139,32 @@ def main():
     ap.add_argument("--max-depth", type=int, default=None)
     ap.add_argument("--max-records", type=int, default=None,
                     help="読み込み後にこの件数まで間引く (局面数を揃えた比較用)")
+    ap.add_argument("--max-steps", type=int, default=None,
+                    help="最適化ステップ数の上限 (データ件数の異なる条件で学習量を揃える用)")
     ap.add_argument("--anchor-frac", type=float, default=0.0,
                     help="深さ制限で外れた分かりきった局面を、制限内件数のこの割合だけ混ぜる")
     ap.add_argument("--anchor-min-abs-s", type=float, default=0.99,
                     help="アンカーとみなす |s| の下限")
+    ap.add_argument("--max-abs-s", type=float, default=None,
+                    help="この値以上の |s| のレコードを外す (残るのは |s| < この値)")
     ap.add_argument("--seed", type=int, default=0,
-                    help="--max-records / --anchor-frac の抽出用シード")
+                    help="学習全体のシード (初期化・シャッフル・抽出)")
     ap.add_argument("--tree", action="store_true",
                     help="木学習モード: r=-99 のレコードを残し r 項をマスクする")
     ap.add_argument("--data-glob", default="data/selfplay_*.json")
     ap.add_argument("--out-dir", default="model")
     args = ap.parse_args()
 
-    print("train_network.py 2026-11-29 v4 (--tree + --max-records + --anchor-frac)")
-    records, anchor_pool = load_records(args.data_glob, args.include_drawn,
-                                        args.max_depth, args.tree,
-                                        args.anchor_min_abs_s)
+    print("train_network.py 2026-12-05 v6 (--max-abs-s value filter)")
+    set_seed(args.seed)
+    print(f"seed: {args.seed}")
+    print(f"max-depth: {args.max_depth}  max-abs-s: {args.max_abs_s}")
+    records, anchor_pool, n_value_dropped = load_records(
+        args.data_glob, args.include_drawn, args.max_depth, args.tree,
+        args.anchor_min_abs_s, args.max_abs_s)
     print(f"records: {len(records):,}")
+    if args.max_abs_s is not None:
+        print(f"dropped by max-abs-s (|s|>={args.max_abs_s}): {n_value_dropped:,}")
     if args.anchor_frac > 0:
         n_anchor = min(int(len(records) * args.anchor_frac), len(anchor_pool))
         anchors = random.Random(args.seed + 1).sample(anchor_pool, n_anchor)
@@ -144,9 +188,14 @@ def main():
     model = model.to(device)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    dataloader = DataLoader(SfenDataset(records), batch_size=args.batch_size, shuffle=True)
+    dl_generator = torch.Generator()
+    dl_generator.manual_seed(args.seed)
+    dataloader = DataLoader(SfenDataset(records), batch_size=args.batch_size,
+                            shuffle=True, generator=dl_generator)
     start = time.time()
     avg_loss = None
+    steps = 0
+    stop = False
     for epoch in range(args.epochs):
         sum_loss = 0.0
         sum_num = 0
@@ -162,10 +211,18 @@ def main():
                     + (1 - args.lam) * torch.sum(r_mask * (outputs - y_r) ** 2))
             loss.backward()
             optimizer.step()
+            steps += 1
             sum_loss += loss.item()
             sum_num += 1
+            if args.max_steps is not None and steps >= args.max_steps:
+                stop = True
+                break
         avg_loss = sum_loss / max(sum_num, 1)
-        print(f"epoch:{epoch} avg loss:{avg_loss:.4f} sec:{int(time.time() - start)}")
+        print(f"epoch:{epoch} avg loss:{avg_loss:.4f} steps:{steps} sec:{int(time.time() - start)}")
+        if stop:
+            print(f"max-steps reached: {steps}")
+            break
+    print(f"total steps: {steps}")
 
     os.makedirs(args.out_dir, exist_ok=True)
     h5 = os.path.join(args.out_dir, "best_single.h5")
