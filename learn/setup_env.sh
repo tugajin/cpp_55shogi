@@ -1,12 +1,15 @@
 #!/bin/sh
-# setup_env.sh 2026-12-05 v1
+# setup_env.sh 2026-12-07 v3
 # cpp_55shogi 学習環境を RunPod / Colab / Kaggle / ローカルに用意する。
 # 設計 (2026-12-05 確定): torch は各環境のプリインストールを再利用し、
 # 統一するのは「手順・検証・版本記録」だけ。ピン留めインストールは
 # torch が無い/壊れている環境へのフォールバックとしてのみ使う。
+# v3 の変更 (2026-12-07): onnxruntime-gpu を通常経路でも導入する。
+# v1 では PINNED 時にしか入らず、通常経路の Pod で欠落したまま学習だけが
+# 通ってしまい、エンジン実行時に対局で初めて露見した (実験12 Pod)。
 # やること: (1) 環境の自動判定 (2) 版本の表示と env_record.txt への記録
-#           (3) 小物依存 (pybind11, onnx) の導入 (4) gamelibs のビルド
-#           (5) check_env.py による検証+ベンチ
+#           (3) 小物依存 (pybind11, onnx, onnxruntime) の導入
+#           (4) gamelibs のビルド (5) check_env.py による検証+ベンチ
 # 配置場所: learn/ ディレクトリ (train_network.py と同じ場所)
 #
 # 使い方:
@@ -20,7 +23,7 @@
 # ../cloud_venv に venv を作る。それ以外は削除・上書きしない。
 set -eu
 
-echo "setup_env.sh 2026-12-05 v1 (reuse-first cloud env setup)"
+echo "setup_env.sh 2026-12-07 v3 (reuse-first cloud env setup)"
 
 TORCH_VER="2.4.1"
 TORCH_INDEX="https://download.pytorch.org/whl/cu121"
@@ -85,11 +88,19 @@ if ! "$PY" -c "import onnx" 2>/dev/null; then
     "$PY" -m pip install "onnx==$ONNX_VER" || \
         echo "WARN: onnx install failed (export_onnx.py 用。学習だけなら不要)"
 fi
+# onnxruntime は Python 側の推論に加え、エンジン (cpp_55shogi) が使う
+# libonnxruntime.so の供給源でもある (setup_pod.sh が capi から取り出す)。
+# 学習だけなら不要なので失敗時は警告に留めるが、check_env.py が
+# 有無とプロバイダを表示するので、欠落したまま気付かないことはない。
+if ! "$PY" -c "import onnxruntime" 2>/dev/null; then
+    "$PY" -m pip install "onnxruntime-gpu==$ORT_VER" || \
+        echo "WARN: onnxruntime-gpu install failed (エンジン実行に必要)"
+fi
 
 # --- 4. 版本の記録 ----------------------------------------------------------
 # 学習ログの先頭にこの出力を残すこと。env_record.txt にも書く。
 {
-    echo "env_record (setup_env.sh 2026-12-05 v1)"
+    echo "env_record (setup_env.sh 2026-12-07 v3)"
     echo "env: $ENV_NAME"
     "$PY" -c "
 import sys, torch
@@ -103,6 +114,11 @@ if torch.cuda.is_available():
     print('capability: sm_%d%d' % (c[0], c[1]))
 import numpy
 print('numpy:', numpy.__version__)
+try:
+    import onnxruntime
+    print('onnxruntime:', onnxruntime.__version__)
+except Exception:
+    print('onnxruntime: not installed')
 "
 } | tee "$LEARN_DIR/env_record.txt"
 

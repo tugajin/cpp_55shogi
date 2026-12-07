@@ -1,13 +1,21 @@
-# 深さ別の s 分布を出すスクリプト (55将棋用, 2026-12-04 v1)
+# 深さ別の s 分布を出すスクリプト (55将棋用, 2026-12-04 v1 / 2026-12-07 v2)
 # 木学習の「全深さが対局で大敗したのは決着局面が多かったからか」を
 # 切り分けるための測定専用スクリプト。学習は行わない。
 #
 # レコードを深さ d ごとに集計し、|s| の帯域別シェアを出す。
-# 帯域の区切りはエンジンの値の作りに合わせている:
-#   - ネットの生評価はノード生成時に ±0.8999 にクランプされる
-#     → |s| > 0.8999 のレコードは証明 (詰み/詰まされ) 由来の
-#       バックアップ値とみなせる
-#   - |s| >= 0.99 はそのうち序盤手数で証明がついたもの (決着局面)
+#
+# v2 訂正 (2026-12-07): v1 の「|s| > 0.8999 は証明由来」という前提は
+# 誤りだったため、帯域の説明を改める。コード上の事実は次のとおり:
+#   - 生評価のクランプは predict() で |score| >= 1.0 の場合にだけ
+#     ±0.8999 へ丸める。生評価・バックアップ値は証明なしでも
+#     0.8999 以上になりうる。
+#   - 証明値は score_win(ply) = 0.9999 - ply/2000 で手数に依存し、
+#     ply >= 201 では 0.8999 未満になる。
+# したがって |s| の帯域は証明由来かどうかを表さない。帯域の区切り
+# 自体は v1 との比較可能性のためにそのまま残し、表示名だけを
+# 「|s| の帯域」として正す。証明由来の判定はレコードの "st"
+# フィールド (2026-12-07 以降の生成データ) で行う。
+#   - |s| >= 0.99 は高絶対値の目安 (決着局面が多い帯域)
 #
 # 使い方:
 #   python3 s_by_depth.py 'data_tree7/selfplay_*.json'
@@ -20,8 +28,8 @@ import glob
 import json
 from collections import Counter
 
-PROOF_LIMIT = 0.8999   # 生評価のクランプ上限。これを超えたら証明由来
-DECIDED = 0.99         # 決着局面の目安
+HIGH_ABS = 0.8999      # 帯域の区切り (v1 との比較用に維持)。証明の境界ではない
+DECIDED = 0.99         # 高絶対値の目安
 CLOSE = 0.1            # 接戦局面の目安
 
 
@@ -30,7 +38,7 @@ def band_of(abs_s):
         return "<=0.1"
     if abs_s <= 0.5:
         return "0.1-0.5"
-    if abs_s <= PROOF_LIMIT:
+    if abs_s <= HIGH_ABS:
         return "0.5-0.8999"
     if abs_s < DECIDED:
         return "0.8999-0.99"
@@ -66,10 +74,10 @@ def fmt_row(label, acc, total):
         return f"{label:>6} {'0':>12}"
     share = acc.n / total * 100 if total else 0.0
     cells = "  ".join(f"{acc.bands[b] / acc.n * 100:5.1f}%" for b in BANDS)
-    proof = sum(acc.bands[b] for b in ("0.8999-0.99", ">=0.99")) / acc.n * 100
+    high = sum(acc.bands[b] for b in ("0.8999-0.99", ">=0.99")) / acc.n * 100
     return (f"{label:>6} {acc.n:>12,} {share:5.1f}%  "
             f"{acc.sum_s / acc.n:+.3f}  {acc.sum_abs / acc.n:.3f}  "
-            f"{cells}  proof {proof:5.1f}%")
+            f"{cells}  |s|>0.8999 {high:5.1f}%")
 
 
 def main():
@@ -78,7 +86,7 @@ def main():
     ap.add_argument("--json", default=None, help="集計結果を JSON でも書き出す先")
     args = ap.parse_args()
 
-    print("s_by_depth.py 2026-12-04 v1")
+    print("s_by_depth.py 2026-12-07 v2")
     files = []
     for pat in args.patterns:
         files.extend(sorted(glob.glob(pat)))
@@ -104,7 +112,7 @@ def main():
     header = (f"{'depth':>6} {'records':>12} {'share':>6}  {'mean_s':>6}  "
               f"{'mean|s|':>7}  " +
               "  ".join(f"{b:>6}" for b in BANDS) +
-              "  proof>0.8999")
+              "  |s|>0.8999")
     print(header)
     max_d = max(by_depth) if by_depth else -1
     for d in range(0, min(max_d, 9) + 1):

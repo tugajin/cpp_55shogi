@@ -79,12 +79,20 @@ public:
         std::filesystem::rename(this->tmp_path, this->final_path);
         this->info.clear();
     }
-    void push_back(const std::string &sfen_str, const nn::NNScore sc) {
-        info.push_back({{"p", sfen_str},{"s", sc},{"r", -99}});
+    // レコード形式 (2026-12-07 で "st" を追加):
+    //   "p": SFEN, "s": 探索値 w, "r": 結果 (木学習では -99 でマスク),
+    //   "d": 探索木の深さ (push_back_with_depth のみ),
+    //   "st": 記録時点のノードの証明状態 (ubfm::NodeState の値。
+    //         1 = 証明勝ち / 2 = 証明負け / 0 = 引き分け /
+    //         -1 = 未解決。手番側視点)
+    // 値フィルタ (|s| の閾値) では証明由来を識別できないことが
+    // 2026-12-07 の照合で判明したため、由来を明示的に残す。
+    void push_back(const std::string &sfen_str, const nn::NNScore sc, const int state) {
+        info.push_back({{"p", sfen_str},{"s", sc},{"r", -99},{"st", state}});
     }
     // 木レコード用: 探索の根からの深さ "d" を付ける (B1 対照実験用)。
-    void push_back_with_depth(const std::string &sfen_str, const nn::NNScore sc, const int depth) {
-        info.push_back({{"p", sfen_str},{"s", sc},{"r", -99},{"d", depth}});
+    void push_back_with_depth(const std::string &sfen_str, const nn::NNScore sc, const int depth, const int state) {
+        info.push_back({{"p", sfen_str},{"s", sc},{"r", -99},{"d", depth},{"st", state}});
     }
     // result は「最初のレコードの手番側から見た結果」を渡すこと。
     // レコードは指し手順に並び手番が交互に入れ替わる前提で、符号を
@@ -1224,7 +1232,8 @@ bool DescentSearcherLocal::interrupt_descent(const uint32 current_num, const uin
 }
 
 void DescentSearcherLocal::add_replay_buffer(ubfm::Node *node, const int depth) {
-    this->replay_buffer.push_back_with_depth(sfen_str(node->pos), node->w, depth);
+    this->replay_buffer.push_back_with_depth(sfen_str(node->pos), node->w, depth,
+                                             static_cast<int>(node->state));
     REP(i, node->child_len) {
 
         ASSERT(i>=0);
@@ -1246,7 +1255,8 @@ Move DescentSearcherLocal::execute_descent(game::Position &pos) {
         this->add_replay_buffer(this->root_node(), 0);
     } else {
         const auto w = this->root_node()->w;
-        this->replay_buffer.push_back(sfen_str(this->root_node()->pos), w);
+        this->replay_buffer.push_back(sfen_str(this->root_node()->pos), w,
+                                      static_cast<int>(this->root_node()->state));
     }
    return this->root_node()->best_move;
 }

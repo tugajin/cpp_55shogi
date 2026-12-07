@@ -73,7 +73,12 @@ PYBIND11_MODULE(gamelibs, m) {
 
     py::class_<game::Position>(m, "Position")
         .def("turn", &game::Position::turn)
-        .def("next",&game::Position::next)
+        // 2026-12-06 修正 (履歴リファクタ Step 1 対応): 子局面の prev_ は
+        // 親の C++ オブジェクトを指すため、子が生きている間は親の
+        // Python オブジェクトを保持する (keep_alive<0, 1>)。これが
+        // ないと game.py の state = state.next(...) 型のループで親が
+        // 解放され、is_draw のチェーン走査が解放済みメモリを読む。
+        .def("next",&game::Position::next, py::keep_alive<0, 1>())
         .def("__str__",&game::Position::str)
         .def("is_win",&game::Position::is_win)
         .def("is_draw",[](const game::Position &p){ return p.is_draw(); })

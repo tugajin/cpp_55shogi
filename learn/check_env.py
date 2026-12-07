@@ -1,7 +1,9 @@
-# check_env.py 2026-12-05 v1
+# check_env.py 2026-12-07 v3
 # cpp_55shogi 学習環境の自己検証 + 簡易ベンチマーク。
 # 検証: torch/CUDA の版本記録、gamelibs (平手の合法手=14、特徴量 42x5x5、
-#       SFEN 往復)、SingleNet (blocks=10, channels=192) の前向き計算。
+#       SFEN 往復)、SingleNet (blocks=10, channels=192) の前向き計算、
+#       onnxruntime の有無とプロバイダ (v3 で追加。v1 では検査しておらず、
+#       欠落したまま学習だけ通って対局で露見したため)。
 # ベンチ: (A) ネットの fwd+bwd だけの samples/sec (GPU 側の天井)
 #         (B) SFEN->特徴量変換の samples/sec (CPU 側の天井)
 #       実学習は DataLoader (num_workers=0) で A と B を直列に通るため、
@@ -11,7 +13,7 @@ import argparse
 import sys
 import time
 
-VERSION = "check_env.py 2026-12-05 v1"
+VERSION = "check_env.py 2026-12-07 v3"
 print(VERSION, flush=True)
 
 EXPECTED_LEGAL = 14            # 平手の合法手 (2026-11-26 に実機で確認済み)
@@ -63,6 +65,20 @@ def main():
     assert out.shape == (2, 1), f"out shape {out.shape}"
     assert float(out.abs().max()) <= 1.0, "tanh output out of range"
     print("SingleNet(blocks=10, channels=192): out (2, 1) OK")
+
+    # --- onnxruntime の確認 (エンジンの .so 供給源 + Python 側推論) ---
+    # 学習だけなら無くても通るので、欠落は WARN に留める。ただし Pod で
+    # エンジン (自己対局・対局) を使う場合は必須。
+    try:
+        import onnxruntime as ort
+        providers = ort.get_available_providers()
+        print(f"onnxruntime: {ort.__version__} providers={providers}")
+        if cuda and "CUDAExecutionProvider" not in providers:
+            print("WARN: CUDAExecutionProvider がありません "
+                  "(onnxruntime-gpu 版が入っているか確認)")
+    except ImportError:
+        print("WARN: onnxruntime が入っていません "
+              "(エンジン実行に必要。setup_env.sh v3 以降で導入されます)")
 
     # --- ベンチ A: ネット fwd+bwd (GPU 側の天井) ---
     net.train()

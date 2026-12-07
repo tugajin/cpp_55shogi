@@ -190,7 +190,7 @@ def main():
 
     dl_generator = torch.Generator()
     dl_generator.manual_seed(args.seed)
-    dataloader = DataLoader(SfenDataset(records), batch_size=args.batch_size,
+    dataloader = DataLoader(SfenDataset(records), batch_size=args.batch_size, num_workers=16, persistent_workers=True,
                             shuffle=True, generator=dl_generator)
     start = time.time()
     avg_loss = None
@@ -245,3 +245,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
