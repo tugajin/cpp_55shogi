@@ -614,6 +614,7 @@ void print_search_params(const int num) {
        <<" batch_predict="<<(ubfm::g_use_batch_predict ? 1 : 0)
        <<" po_num="<<g_selfplay_po
        <<" budget=exact"
+       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" epsilon=0.1"          // choice_best_move_e_greedy の rand_double() < 0.1
        <<" random_start=0.5"     // selfplay() の rand_double() < 0.5（ランダム進行局面 / 平手）
        <<" random_plies=4..20"   // generate_random_position
@@ -754,6 +755,7 @@ void execute_probe(const std::string &sfen_path, const int po_num) {
        <<" batch_predict=1"
        <<" po_num="<<g_probe_po
        <<" budget=exact"
+       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" epsilon=0"
        <<"\n";
     model::g_batch_predictor.start(0, 128, 1000);
@@ -892,6 +894,7 @@ void execute_dump(const std::string &sfen_path, const int po_num,
        <<" batch_predict=1"
        <<" po_num="<<g_dump_po
        <<" budget=exact"
+       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<"\n";
     model::g_batch_predictor.start(0, 128, 1000);
 
@@ -915,6 +918,7 @@ void execute_dump(const std::string &sfen_path, const int po_num,
     }
     ofs<<"DUMP_PARAMS positions="<<g_dump_items.size()
        <<" po_num="<<g_dump_po
+       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" workers="<<SelfPlayWorker::NUM<<"\n";
     auto n_ok = 0;
     for (const auto &item : g_dump_items) {
@@ -1031,6 +1035,7 @@ void execute_match(const int num_games, const int po_num) {
        <<" workers="<<SelfPlayWorker::NUM
        <<" po_num="<<g_match_po
        <<" budget=exact"
+       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" epsilon=0"
        <<" batch_predict=0"
        <<" start=hirate/random alternating by pair, shared within pair"

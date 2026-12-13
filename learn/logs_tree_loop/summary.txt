@@ -1,0 +1,12 @@
+gen 3 (model_tree3 vs model_tree2): decisive_rate_a=0.6250
+  ALL                    n=15000  A55=0.447 A55e=0.593 top4=0.808 B55=0.692 (72463) V55=0.711
+gen 4 (model_tree4 vs model_tree3): decisive_rate_a=0.6200
+  ALL                    n=15000  A55=0.462 A55e=0.605 top4=0.818 B55=0.693 (72463) V55=0.727
+gen 5 (model_tree5 vs model_tree4): decisive_rate_a=0.6000
+  ALL                    n=15000  A55=0.460 A55e=0.608 top4=0.821 B55=0.693 (72463) V55=0.738
+gen 6 (model_tree6 vs model_tree5): decisive_rate_a=0.5300
+  ALL                    n=15000  A55=0.461 A55e=0.609 top4=0.819 B55=0.695 (72463) V55=0.741
+gen 7 (model_tree7 vs model_tree6_b10): decisive_rate_a=0.4900
+  ALL                    n=15000  A55=0.468 A55e=0.612 top4=0.821 B55=0.702 (72463) V55=0.743
+gen 7 (model_tree7 vs model_tree6_b10): decisive_rate_a=0.4950
+  ALL                    n=15000  A55=0.469 A55e=0.614 top4=0.824 B55=0.696 (72463) V55=0.748

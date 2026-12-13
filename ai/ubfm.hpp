@@ -28,6 +28,12 @@ namespace ubfm {
 
 inline bool g_use_batch_predict = false;
 
+// 2026-12-10 実験14: 展開打ち切り。0 より大きいとき、バックアップ値の
+// 絶対値がこの値以上の子ノードには降下しない (next_child_vl で解決済み
+// ノードと同様にスキップする)。打ち切られるのは木の成長だけで、値の
+// backup (update_node) や着手選択は通常どおり行われる。0 = 無効 (従来)。
+inline double g_expansion_cutoff = 0.0;
+
 enum NodeState : int {
     NodeDraw = 0,
     NodeWin = 1,
@@ -165,6 +171,12 @@ public:
     int child_len;
     int ply;
 };
+
+// 2026-12-10 実験14: ノードのバックアップ値が展開打ち切りの対象か。
+inline bool is_expansion_cutoff(const Node *node) {
+    return g_expansion_cutoff > 0.0
+        && std::fabs(static_cast<double>(node->w)) >= g_expansion_cutoff;
+}
 
 struct VLLeafInfo {
     Node *leaf;
@@ -572,6 +584,11 @@ Node *UBFMSearcherLocal::next_child_vl(const Node *node) const {
         auto child = node->child(i);
         ASSERT(std::fabs(child->w) <= 1);
         if (child->is_resolved()) { continue; }
+        // 2026-12-10 実験14: 打ち切り対象の子には降下しない (未展開なら
+        // 展開されず、展開済みならその下はもう成長しない)。全ての子が
+        // 対象外になると nullptr を返し、呼び出し側 (select_leaf_vl) は
+        // このノード自体を非展開の葉として扱う (解決済みのみの場合と同じ)。
+        if (is_expansion_cutoff(child)) { continue; }
         const auto score = -child->w
                          - nn::NNScore(child->vl * VL_WEIGHT)
                          + static_cast<nn::NNScore>(rand_gaussian(0.0, 0.2));

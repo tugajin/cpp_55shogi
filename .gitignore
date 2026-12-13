@@ -12,3 +12,5 @@ gmon.out
 *.onnx
 venv
 *.data
+anchors*
+dump_*

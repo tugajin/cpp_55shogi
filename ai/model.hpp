@@ -19,7 +19,10 @@ namespace model {
 
 // ONNX Runtime version of GPUModel (どうぶつ版 model.hpp 2026-11-25 から移植)。
 // Model contract (see learn/export_onnx.py):
-//   input  "input" float32 (N, 42, 5, 5), batch axis dynamic
+//   input  "input" float32 (N, C, 5, 5), batch axis dynamic
+//   C は 42 (従来) か 84 (利き特徴つき, 2026-12-13 v3)。
+//   特徴量は常に84ch作り、モデルの入力形状に合わせて先頭 C ch を渡す
+//   (先頭42ch は従来と同一なので 42ch モデルもそのまま使える)。
 //   output "value" float32 (N, 1)
 //   opset 17, file ./model/best_single.onnx
 // どうぶつ版との差分: oracle 依存 (predict_problem / test_oracle_model) を
@@ -47,6 +50,7 @@ public:
     void predict(std::vector<nn::Feature> &feat_list, std::vector<nn::NNScore> &outputs);
     static constexpr int GPU_NUM = 2;  // match モードの2モデル目用
     PredictStats stats;
+    int input_channels = nn::FEAT_SIZE_BASE;
 private:
     Ort::Env env;
     std::unique_ptr<Ort::Session> session;
@@ -190,6 +194,15 @@ void GPUModel::load_model(const int id, const std::string &path) {
                 cuda_ok = false;
             }
             this->session = std::make_unique<Ort::Session>(this->env, path.c_str(), session_options);
+            // 入力チャネル数を ONNX から読む (42 or 84)
+            {
+                auto type_info = this->session->GetInputTypeInfo(0);
+                auto shape = type_info.GetTensorTypeAndShapeInfo().GetShape();
+                if (shape.size() == 4 && shape[1] > 0) {
+                    this->input_channels = static_cast<int>(shape[1]);
+                }
+                Tee<<" input_channels="<<this->input_channels;
+            }
             this->use_cuda = cuda_ok;
             Tee<<(this->use_cuda ? "GPU" : "CPU")<<" end\n";
             this->lock_gpu.unlock();
@@ -212,15 +225,16 @@ void GPUModel::predict(std::vector<nn::Feature> &feat_list, std::vector<nn::NNSc
     auto t0 = std::chrono::steady_clock::now();
     // Flatten features: per sample, channel-major (FEAT_SIZE) x (FILE_SIZE x RANK_SIZE).
     std::vector<float> input_data;
-    input_data.reserve(static_cast<size_t>(batch) * nn::FEAT_SIZE * SQUARE_SIZE);
+    const int channels = this->input_channels;
+    input_data.reserve(static_cast<size_t>(batch) * channels * SQUARE_SIZE);
     for (auto &feat : feat_list) {
-        REP(c, nn::FEAT_SIZE) {
+        REP(c, channels) {
             REP(s, SQUARE_SIZE) {
                 input_data.push_back(static_cast<float>(feat[c][s]));
             }
         }
     }
-    const std::array<int64_t, 4> input_shape{batch, nn::FEAT_SIZE, FILE_SIZE, RANK_SIZE};
+    const std::array<int64_t, 4> input_shape{batch, channels, FILE_SIZE, RANK_SIZE};
     const char* input_names[] = {"input"};
     const char* output_names[] = {"value"};
 

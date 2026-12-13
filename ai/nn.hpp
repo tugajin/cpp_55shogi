@@ -6,10 +6,14 @@
 #include "common.hpp"
 #include <vector>
 namespace nn {
-// 2026-11-26 v3 (55将棋移植): 特徴量は手番側視点で統一する。
+// 2026-11-26 v3 (55将棋移植) / 2026-12-13 v5 (利き特徴84ch: 近接/遠隔/影利き分離): 特徴量は手番側視点で統一する。
 // どうぶつ版 (42ch) との違い:
-//  - 利き特徴 (Attacker) は 55 側 attack.hpp に実装がないため入れない。
-//    必要になれば Attacker を実装して追加する。
+//  - 利き特徴は当初入れていなかったが、2026-12-13 に末尾へ追加した
+//    (42ch -> 84ch)。dlshogi 方式を拡張し、近接/遠隔を分け、
+//    YSS 風の影利き (駒1枚貫通、貫通した駒の色で分離) も入れる。
+//    先頭42ch は従来と完全同一なので、42ch モデルには先頭だけを
+//    渡せば従来どおり使える (model.hpp が ONNX の入力形状を見て
+//    チャネル数を合わせる)。
 //  - どうぶつ版は「黒の駒はそのまま、白の駒は反転」という駒色ごとの
 //    写像だったが、55 では盤全体を手番側視点にそろえる (後手番なら
 //    全駒を反転マスに置く) ため、色が違っても同じ形は同じ特徴になる。
@@ -23,15 +27,22 @@ namespace nn {
 //   合わせて2枚とも自分の持ち駒になりうる。v1 では「1枚まで」と
 //   誤って二値プレーンにしたが、ランダム対局5局以内に2枚持ちが
 //   3回出現するほど普通の事象であり、v2 で修正した。
-// チャンネル構成 (42ch):
+// チャンネル構成 (84ch = 従来42ch + 利き42ch):
 //   0- 9: 自分の盤上の駒 (歩,銀,金,角,飛,玉,と,成銀,馬,龍)
 //  10-19: 相手の盤上の駒 (同順)
-//  20-29: 自分の持ち駒 (歩,銀,金,角,飛) × (1枚目, 2枚目) ※全面1/0
-//         2枚持ちのときは両プレーンとも1 (どうぶつ版 CALC_FEAT_HAND と同じ)
+//  20-29: 自分の持ち駒 (歩,銀,金,角,飛) x (1枚目, 2枚目) ※全面1/0
 //  30-39: 相手の持ち駒 (同順)
 //  40: 自玉が王手されている (全面1/0)
 //  41: 敵玉に王手がかかっている (全面1/0)
-constexpr inline int FEAT_SIZE = 42;
+//  利き (片側21ch x 2。自分 42-62、相手 63-83):
+//   +0-11: 駒種ごとの利き (歩,銀,金,角,飛,玉,と,成銀,
+//          馬の斜め走り, 馬の上下左右, 龍の上下左右走り, 龍の斜め)
+//   +12-14: 近接利きの数 (1個以上, 2個以上, 3個以上の累積平面)
+//   +15-16: 遠隔利きの数 (1個以上, 2個以上)
+//   +17-18: 影利き・自分の駒を貫通 (1個以上, 2個以上)
+//   +19-20: 影利き・相手の駒を貫通 (1個以上, 2個以上)
+constexpr inline int FEAT_SIZE = 84;
+constexpr inline int FEAT_SIZE_BASE = 42;
 typedef std::vector<std::vector<int>> Feature;
 typedef double NNScore;
 
@@ -107,6 +118,50 @@ Feature feature(const game::Position &pos) {
     if (attack::is_attacked(pos, pos.king_sq(opp), me)) {
         REP(s, SQUARE_SIZE) {
             feat[41][s] = 1;
+        }
+    }
+    // 利き特徴 (2026-12-13 v5, 84ch)。
+    // Attacker は盤面座標 (sq_to_index) で数えるので、後手番では
+    // 駒配置と同じく反転マスへ写す (index の 180度回転 = 24-index)。
+    {
+        const attack::Attacker attacker(pos);
+        // 駒種別平面の並び: (駒, kind) kind 0=近接 1=遠隔。
+        // 馬・龍は走りと近接を別平面にする。
+        static constexpr Piece ATK_PIECES[12] = {
+            PAWN, SILVER, GOLD, BISHOP, ROOK, KING, PPAWN, PSILVER,
+            PBISHOP, PBISHOP, PROOK, PROOK
+        };
+        static constexpr int ATK_KIND[12] = {
+            0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0
+        };
+        REP(index, SQUARE_SIZE) {
+            const auto out_index = flip ? (SQUARE_SIZE - 1 - index) : index;
+            REP(side, 2) {
+                const auto c = (side == 0) ? me : opp;
+                const int base = 42 + side * 21;
+                REP(i, 12) {
+                    if (attacker.attacker_piece_num[c][index]
+                            [ATK_PIECES[i]][ATK_KIND[i]] != 0) {
+                        feat[base + i][out_index] = 1;
+                    }
+                }
+                REP(n, 3) {
+                    if (attacker.step_num[c][index] >= n + 1) {
+                        feat[base + 12 + n][out_index] = 1;
+                    }
+                }
+                REP(n, 2) {
+                    if (attacker.slider_num[c][index] >= n + 1) {
+                        feat[base + 15 + n][out_index] = 1;
+                    }
+                    if (attacker.shadow_own_num[c][index] >= n + 1) {
+                        feat[base + 17 + n][out_index] = 1;
+                    }
+                    if (attacker.shadow_enemy_num[c][index] >= n + 1) {
+                        feat[base + 19 + n][out_index] = 1;
+                    }
+                }
+            }
         }
     }
     return feat;

@@ -16,6 +16,10 @@
 // 2026-11-26 v1 (55将棋移植): どうぶつ版 main.cpp (2026-11-25 時点) の
 // CLI 構成を移植。モード: selfplay (既定) / probe / dump / match / test。
 // test は従来の検証スイート (test_gen / test_mate / test_attack / test_gen3)。
+// 2026-12-10 実験14: 展開打ち切り (ubfm::g_expansion_cutoff) を末尾の
+// 任意引数で受け取る。selfplay: <games> [po] [cutoff] /
+// probe: <file> [po] [cutoff] / dump: <file> [po] [out] [cutoff]。
+// match には付けない (対局は常時打ち切りなし)。
 
 TeeStream Tee;
 
@@ -71,6 +75,7 @@ int main(int argc, char **argv){
     std::string match_b;
     int match_games = 0;
     int match_po = 100;
+    double expansion_cutoff = 0.0;
     if (argc > 1) {
         std::string arg1(argv[1]);
         if (arg1 == "test") {
@@ -83,6 +88,9 @@ int main(int argc, char **argv){
             if (argc > 3) {
                 probe_po = std::stoi(argv[3]);
             }
+            if (argc > 4) {
+                expansion_cutoff = std::stod(argv[4]);
+            }
         } else if (arg1 == "dump") {
             mode = "dump";
             if (argc > 2) {
@@ -93,6 +101,9 @@ int main(int argc, char **argv){
             }
             if (argc > 4) {
                 dump_out = std::string(argv[4]);
+            }
+            if (argc > 5) {
+                expansion_cutoff = std::stod(argv[5]);
             }
         } else if (arg1 == "match") {
             mode = "match";
@@ -113,8 +124,12 @@ int main(int argc, char **argv){
             if (argc > 2) {
                 selfplay_po = std::stoi(argv[2]);
             }
+            if (argc > 3) {
+                expansion_cutoff = std::stod(argv[3]);
+            }
         }
     }
+    ubfm::g_expansion_cutoff = expansion_cutoff;
     check_mode();
     attack::init();
     hash::init();
@@ -142,13 +157,13 @@ int main(int argc, char **argv){
 
     if (mode == "probe") {
         if (probe_sfen.empty()) {
-            Tee<<"usage: cpp_55shogi probe <sfen_file> [po_num]\n";
+            Tee<<"usage: cpp_55shogi probe <sfen_file> [po_num] [cutoff]\n";
             return 1;
         }
         selfplay::execute_probe(probe_sfen, probe_po);
     } else if (mode == "dump") {
         if (dump_sfen.empty()) {
-            Tee<<"usage: cpp_55shogi dump <sfen_file> [po_num] [out_file]\n";
+            Tee<<"usage: cpp_55shogi dump <sfen_file> [po_num] [out_file] [cutoff]\n";
             return 1;
         }
         selfplay::execute_dump(dump_sfen, dump_po, dump_out);

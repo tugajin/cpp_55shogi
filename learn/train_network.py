@@ -1,4 +1,4 @@
-# 最小の学習スクリプト (55将棋用, 2026-11-26 v1 / 2026-11-28 v2 / 2026-11-29 v3 / 2026-11-29 v4 / 2026-12-04 v5 / 2026-12-05 v6)
+# 最小の学習スクリプト (55将棋用, 2026-11-26 v1 / 2026-11-28 v2 / 2026-11-29 v3 / 2026-11-29 v4 / 2026-12-04 v5 / 2026-12-05 v6 / 2026-12-12 v7)
 # data/selfplay_*.json のレコード {p: SFEN, s: 探索値, r: 結果, d: 深さ(任意)}
 # を読み、どうぶつ版 train_arm.py と同じ損失
 #   loss = lam * Σ(out - s)^2 + (1 - lam) * Σ(mask * (out - r)^2)
@@ -47,6 +47,14 @@
 #   外れたレコードはアンカー候補にも入れない (決着局面を混ぜ戻さ
 #   ないため)。外れた件数は読み込み時に dropped by max-abs-s と
 #   して表示する。未指定なら v5 と同じ読み込み結果になる。
+#
+# v7 の変更点 (大規模プールでのメモリ対策):
+#   acc4 プール (865万件) で num_workers=16 の DataLoader が
+#   ワーカーごとにデータセットを複製してメモリを圧迫し、PC が
+#   フリーズした (2026-12-12)。対策として、レコードをタプルの
+#   リストではなく SFEN の連結バイト列 + NumPy 配列で保持し
+#   (ワーカー間で共有され複製が起きにくい)、--num-workers で
+#   ワーカー数を指定できるようにした (既定 4)。
 #
 # 使い方:
 #   python3 train_network.py [--epochs 20] [--lam 0.5] [--init model/best_single.h5]
@@ -110,18 +118,33 @@ def load_records(pattern, include_drawn, max_depth, tree, anchor_min_abs_s=0.99,
 
 
 class SfenDataset(Dataset):
+    # rows は (p, s, r, r_mask) のタプル列。保持形式はメモリ節約のため
+    # SFEN 連結バイト列 + オフセット配列 + float32 配列に変換する。
     def __init__(self, rows):
-        self.rows = rows
+        blob = bytearray()
+        offsets = np.empty(len(rows) + 1, dtype=np.int64)
+        self.s_arr = np.empty(len(rows), dtype=np.float32)
+        self.r_arr = np.empty(len(rows), dtype=np.float32)
+        self.mask_arr = np.empty(len(rows), dtype=np.float32)
+        for i, (p, s, r, r_mask) in enumerate(rows):
+            offsets[i] = len(blob)
+            blob += p.encode()
+            self.s_arr[i] = s
+            self.r_arr[i] = r
+            self.mask_arr[i] = r_mask
+        offsets[len(rows)] = len(blob)
+        self.blob = bytes(blob)
+        self.offsets = offsets
 
     def __getitem__(self, index):
-        p, s, r, r_mask = self.rows[index]
+        p = self.blob[self.offsets[index]:self.offsets[index + 1]].decode()
         state = State.from_sfen(p)
         file, rank, channel = DN_INPUT_SHAPE
         feature = np.array(state.feature()).reshape(channel, file, rank)
-        return feature, s, r, r_mask
+        return feature, self.s_arr[index], self.r_arr[index], self.mask_arr[index]
 
     def __len__(self):
-        return len(self.rows)
+        return len(self.s_arr)
 
 
 def main():
@@ -151,11 +174,13 @@ def main():
                     help="学習全体のシード (初期化・シャッフル・抽出)")
     ap.add_argument("--tree", action="store_true",
                     help="木学習モード: r=-99 のレコードを残し r 項をマスクする")
+    ap.add_argument("--num-workers", type=int, default=4,
+                    help="DataLoader のワーカー数 (大規模プールでは増やしすぎるとメモリを圧迫する)")
     ap.add_argument("--data-glob", default="data/selfplay_*.json")
     ap.add_argument("--out-dir", default="model")
     args = ap.parse_args()
 
-    print("train_network.py 2026-12-05 v6 (--max-abs-s value filter)")
+    print("train_network.py 2026-12-12 v7 (compact dataset, --num-workers)")
     set_seed(args.seed)
     print(f"seed: {args.seed}")
     print(f"max-depth: {args.max_depth}  max-abs-s: {args.max_abs_s}")
@@ -190,8 +215,12 @@ def main():
 
     dl_generator = torch.Generator()
     dl_generator.manual_seed(args.seed)
-    dataloader = DataLoader(SfenDataset(records), batch_size=args.batch_size, num_workers=16, persistent_workers=True,
-                            shuffle=True, generator=dl_generator)
+    dataset = SfenDataset(records)
+    del records
+    dataloader = DataLoader(dataset, batch_size=args.batch_size,
+                            shuffle=True, generator=dl_generator,
+                            num_workers=args.num_workers,
+                            persistent_workers=args.num_workers > 0)
     start = time.time()
     avg_loss = None
     steps = 0
@@ -245,4 +274,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
