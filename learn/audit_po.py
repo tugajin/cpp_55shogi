@@ -1,4 +1,4 @@
-# po 別後悔の測定 (2026-12-12 v1)
+# po 別後悔の測定 (2026-12-21 v2: ONNX外部データ対応)
 #
 # 監査ラベル (Fairy 800k nodes, MultiPV=4) の局面に対して、エンジンの
 # probe モード (UBFM 探索、epsilon=0) を po 別に回し、選んだ手の後悔を
@@ -164,6 +164,12 @@ def run_probe(engine, model, sfen_path, po):
         os.makedirs(os.path.join(tmp, "model"))
         os.symlink(os.path.abspath(model),
                    os.path.join(tmp, "model", "best_single.onnx"))
+        # ONNX外部データ (best_single.onnx.data) がある場合は一緒にリンクする。
+        # これが無いとエンジンが重みを読めない (2026-12-21 distill45で確認)。
+        data = os.path.abspath(model) + ".data"
+        if os.path.exists(data):
+            os.symlink(data, os.path.join(tmp, "model",
+                                          "best_single.onnx.data"))
         cwd = tmp
     else:
         cwd = None

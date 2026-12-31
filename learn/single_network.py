@@ -1,6 +1,7 @@
 # ====================
-# シングルネットワークの作成 (55将棋用, 2026-11-26 v1)
-# どうぶつ版 single_network.py から移植。入力は 42ch x 5 x 5。
+# シングルネットワークの作成 (55将棋用, 2026-11-26 v1 / 2026-12-13 v2 利き特徴)
+# どうぶつ版 single_network.py から移植。入力は 42ch (従来) または
+# 84ch (利き特徴つき, 先頭42ch は従来と同一) x 5 x 5。
 # ====================
 
 # パッケージのインポート
@@ -14,7 +15,8 @@ from game import *
 # パラメータの準備
 DN_FILTERS  = 256 # 畳み込み層のカーネル数（本家は256）
 DN_RESIDUAL_NUM =  16 # 残差ブロックの数（本家は19）
-DN_INPUT_SHAPE = (5, 5, 42) # 入力シェイプ (file, rank, channel)
+DN_INPUT_SHAPE = (5, 5, 42) # 入力シェイプ (file, rank, channel) 従来42ch
+DN_INPUT_CHANNELS_ATTACK = 84 # 利き特徴つき (42 + 利き42)
 DN_OUTPUT_SIZE = 5 * 5 * 8 # 価値ヘッドの幅 (どうぶつ版の 3*4*5*8 に対応する形)
 
 class ResNetBlock(nn.Module):
@@ -36,9 +38,10 @@ class ResNetBlock(nn.Module):
         return F.relu(out + x)
 
 class SingleNet(nn.Module):
-    def __init__(self, blocks=3, channels=192, fcl=256, drop=False):
+    def __init__(self, blocks=3, channels=192, fcl=256, drop=False,
+                 in_channels=DN_INPUT_SHAPE[2]):
         super(SingleNet, self).__init__()
-        self.convl1 = nn.Conv2d(in_channels=DN_INPUT_SHAPE[2], out_channels=channels, kernel_size=3, padding=1, bias=False)
+        self.convl1 = nn.Conv2d(in_channels=in_channels, out_channels=channels, kernel_size=3, padding=1, bias=False)
 
         self.norm1 = nn.BatchNorm2d(channels)
 

@@ -157,6 +157,24 @@ private:
     std::vector<DescentSearcherLocal> worker;
 };
 
+// 探索方式 (2026-12-15 PUCT 追加):
+//  UBFM = 従来の Descent (ミニマックス backup + ガウスノイズ降下)。
+//  PUCT = PUCT 選択 + 平均 backup。現モデルは価値のみで方策がないため
+//         事前分布は一様 (方策なし PUCT)。方策ヘッドを付けたら
+//         ubfm::Node::prior に方策確率を入れるだけで本物の PUCT になる。
+//  展開時の推論は UBFM と同じ「全子局面を一括評価」で、po の意味
+//  (葉の展開回数) と推論回数の構造を揃えてある。差は選択と backup だけ。
+enum class SearchKind { UBFM, PUCT, DESCENT };
+inline const char *search_kind_name(const SearchKind kind) {
+    return (kind == SearchKind::PUCT) ? "puct" : (kind == SearchKind::DESCENT) ? "descent" : "ubfm";
+}
+inline bool parse_search_kind(const std::string &s, SearchKind &kind) {
+    if (s == "ubfm") { kind = SearchKind::UBFM; return true; }
+    if (s == "puct") { kind = SearchKind::PUCT; return true; }
+    if (s == "descent") { kind = SearchKind::DESCENT; return true; }
+    return false;
+}
+
 class DescentSearcherLocal : public ubfm::UBFMSearcherLocal {
 public:
     DescentSearcherLocal(const int id, const int gpu_id, SelfPlayWorker * selfplay) :
@@ -167,6 +185,10 @@ public:
     void run_dump();
     void run_match();
     void search_descent(const uint32 simulation_num);
+    void search_puct(const uint32 simulation_num);
+    void search_descent_batched(const uint32 simulation_num);
+    SearchKind kind = SearchKind::UBFM;
+    double c_puct = 1.0;
     void selfplay();
     ReplayBuffer replay_buffer;
     // Step 2: 対局の進行を保持するライン (自己対局・対局で共用)。
@@ -186,6 +208,9 @@ private:
                         int &ply_out);
     ubfm::Node *probe_search(game::Position &pos);
     ubfm::Node *choice_best_move_probe();
+    ubfm::Node *choice_best_move_puct();
+    ubfm::VLLeafInfo select_leaf_puct(ubfm::Node *root);
+    void backup_puct(ubfm::VLLeafInfo &info);
     bool interrupt_descent(const uint32 current_num, const uint32 simulation_num) const;
     void add_replay_buffer(ubfm::Node *node, const int depth);
     void choice_best_move_e_greedy();
@@ -312,10 +337,14 @@ extern SelfPlayInfo g_selfplay_info;
 // 自己対局1手あたりの探索回数。既定は 100 で、コマンドライン第2引数
 // (cpp_55shogi <games> [po]) で変更できる。
 extern int g_selfplay_po;
+extern SearchKind g_selfplay_kind;
 
 // 探索予算の実績集計: search_descent が処理した葉数を全ワーカー合算で数える。
 extern std::atomic<long long> g_search_leaf_total;
 extern std::atomic<long long> g_search_call_total;
+// Descent 版の降下回数と、そのうち終局・証明に到達した回数。
+extern std::atomic<long long> g_descent_path_total;
+extern std::atomic<long long> g_descent_terminal_total;
 
 // probe モード（学習なしの探索測定）:
 // 固定局面リスト (SFEN) に対して生成時と同じ探索を ε=0 で回し、
@@ -328,7 +357,11 @@ struct ProbeItem {
 };
 extern std::vector<ProbeItem> g_probe_items;
 extern int g_probe_po;
-void execute_probe(const std::string &sfen_path, const int po_num);
+extern SearchKind g_probe_kind;
+extern double g_probe_c_puct;
+void execute_probe(const std::string &sfen_path, const int po_num,
+                   const SearchKind kind = SearchKind::UBFM,
+                   const double c_puct = 1.0);
 
 // dump モード（予算の蒸留用）:
 // 固定局面リスト (SFEN) に対して浅い探索を回し、探索木そのものを
@@ -436,7 +469,13 @@ extern int g_match_pairs;
 extern int g_match_po;
 extern std::string g_match_name_a;
 extern std::string g_match_name_b;
-void execute_match(const int num_games, const int po_num);
+extern SearchKind g_match_kind_a;
+extern SearchKind g_match_kind_b;
+extern double g_match_c_puct;
+void execute_match(const int num_games, const int po_num,
+                   const SearchKind kind_a = SearchKind::UBFM,
+                   const SearchKind kind_b = SearchKind::UBFM,
+                   const double c_puct = 1.0);
 
 // ランダム開始局面: 平手からランダムに指して作る (どうぶつ版の
 // 駒ランダム配置の代替)。途中で終局した場合は作り直す。
@@ -599,10 +638,14 @@ void test_draw_uec() {
 inline void print_search_stats(const char *mode) {
     const auto calls = g_search_call_total.exchange(0);
     const auto leaves = g_search_leaf_total.exchange(0);
+    const auto descents = g_descent_path_total.exchange(0);
+    const auto terminal_descents = g_descent_terminal_total.exchange(0);
     Tee<<"SEARCH_STATS mode="<<mode
        <<" searches="<<calls
        <<" leaves="<<leaves
        <<" mean_leaves="<<(calls > 0 ? static_cast<double>(leaves) / static_cast<double>(calls) : 0.0)
+       <<" descents="<<descents
+       <<" terminal_descents="<<terminal_descents
        <<"\n";
 }
 
@@ -613,8 +656,9 @@ void print_search_params(const int num) {
        <<" use_descent="<<(USE_DESCENT ? 1 : 0)
        <<" batch_predict="<<(ubfm::g_use_batch_predict ? 1 : 0)
        <<" po_num="<<g_selfplay_po
+       <<" kind="<<search_kind_name(g_selfplay_kind)
+       <<" version=2026-12-25descent2"
        <<" budget=exact"
-       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" epsilon=0.1"          // choice_best_move_e_greedy の rand_double() < 0.1
        <<" random_start=0.5"     // selfplay() の rand_double() < 0.5（ランダム進行局面 / 平手）
        <<" random_plies=4..20"   // generate_random_position
@@ -629,8 +673,10 @@ void print_search_params(const int num) {
        <<"\n";
 }
 
-void execute_selfplay(const int num, const int po_num) {
+void execute_selfplay(const int num, const int po_num,
+                      const SearchKind kind = SearchKind::UBFM) {
     g_selfplay_po = po_num;
+    g_selfplay_kind = kind;
     g_thread_counter = 0;
     g_selfplay_info.init();
     g_selfplay_info.set_limit(num);
@@ -675,6 +721,8 @@ void DescentSearcherLocal::probe_loop() {
         auto pos = sfen::sfen(item.sfen);
         this->global->clear_tree();
         this->po_num = g_probe_po;
+        this->kind = g_probe_kind;
+        this->c_puct = g_probe_c_puct;
         auto child = this->probe_search(pos);
         if (child == nullptr) {
             item.ok = 0;
@@ -688,9 +736,18 @@ void DescentSearcherLocal::probe_loop() {
 
 ubfm::Node *DescentSearcherLocal::probe_search(game::Position &pos) {
     this->root_node()->pos = pos;
-    this->search_descent(this->po_num);
+    if (this->kind == SearchKind::PUCT) {
+        this->search_puct(this->po_num);
+    } else if (this->kind == SearchKind::DESCENT) {
+        this->search_descent_batched(this->po_num);
+    } else {
+        this->search_descent(this->po_num);
+    }
     if (this->root_node()->child_len == 0) {
         return nullptr;
+    }
+    if (this->kind == SearchKind::PUCT) {
+        return this->choice_best_move_puct();
     }
     return this->choice_best_move_probe();
 }
@@ -727,7 +784,8 @@ ubfm::Node *DescentSearcherLocal::choice_best_move_probe() {
     return child;
 }
 
-void execute_probe(const std::string &sfen_path, const int po_num) {
+void execute_probe(const std::string &sfen_path, const int po_num,
+                   const SearchKind kind, const double c_puct) {
     // 局面ファイル: 1行1局面 (SFEN)。空行と # 始まりは無視。
     std::ifstream ifs(sfen_path);
     if (!ifs) {
@@ -735,6 +793,8 @@ void execute_probe(const std::string &sfen_path, const int po_num) {
         return;
     }
     g_probe_po = po_num;
+    g_probe_kind = kind;
+    g_probe_c_puct = c_puct;
     g_probe_items.clear();
     std::string line;
     while (std::getline(ifs, line)) {
@@ -754,8 +814,10 @@ void execute_probe(const std::string &sfen_path, const int po_num) {
        <<" use_descent="<<(USE_DESCENT ? 1 : 0)
        <<" batch_predict=1"
        <<" po_num="<<g_probe_po
+       <<" kind="<<search_kind_name(g_probe_kind)
+       <<" version=2026-12-25descent2"
+       <<" c_puct="<<g_probe_c_puct
        <<" budget=exact"
-       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" epsilon=0"
        <<"\n";
     model::g_batch_predictor.start(0, 128, 1000);
@@ -894,7 +956,6 @@ void execute_dump(const std::string &sfen_path, const int po_num,
        <<" batch_predict=1"
        <<" po_num="<<g_dump_po
        <<" budget=exact"
-       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<"\n";
     model::g_batch_predictor.start(0, 128, 1000);
 
@@ -918,7 +979,6 @@ void execute_dump(const std::string &sfen_path, const int po_num,
     }
     ofs<<"DUMP_PARAMS positions="<<g_dump_items.size()
        <<" po_num="<<g_dump_po
-       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" workers="<<SelfPlayWorker::NUM<<"\n";
     auto n_ok = 0;
     for (const auto &item : g_dump_items) {
@@ -942,6 +1002,10 @@ void SelfPlayWorker::init_match() {
     // 双方向リンクは再確保が済んだ後に張る（この後 emplace はしない）
     this->worker[0].match_partner = &this->worker[1];
     this->worker[1].match_partner = &this->worker[0];
+    this->worker[0].kind = g_match_kind_a;
+    this->worker[1].kind = g_match_kind_b;
+    this->worker[0].c_puct = g_match_c_puct;
+    this->worker[1].c_puct = g_match_c_puct;
     this->clear_tree();
     g_thread_counter++;
 }
@@ -1016,8 +1080,13 @@ int DescentSearcherLocal::play_match_game(GameLine &line,
     }
 }
 
-void execute_match(const int num_games, const int po_num) {
+void execute_match(const int num_games, const int po_num,
+                   const SearchKind kind_a, const SearchKind kind_b,
+                   const double c_puct) {
     g_match_po = po_num;
+    g_match_kind_a = kind_a;
+    g_match_kind_b = kind_b;
+    g_match_c_puct = c_puct;
     g_match_pairs = num_games / 2;
     g_match_pair_counter.store(0);
     g_match_info.init();
@@ -1027,15 +1096,17 @@ void execute_match(const int num_games, const int po_num) {
     // バッチ予測はスロット0固定なので使わない（モデル振り分けのため）。
     ubfm::g_use_batch_predict = false;
     Tee<<"MATCH_PARAMS"
-       <<" version=2026-11-26v1"
+       <<" version=2026-12-25descent2"
        <<" model_a="<<g_match_name_a
        <<" model_b="<<g_match_name_b
+       <<" kind_a="<<search_kind_name(g_match_kind_a)
+       <<" kind_b="<<search_kind_name(g_match_kind_b)
+       <<" c_puct="<<g_match_c_puct
        <<" games="<<(g_match_pairs * 2)
        <<" pairs="<<g_match_pairs
        <<" workers="<<SelfPlayWorker::NUM
        <<" po_num="<<g_match_po
        <<" budget=exact"
-       <<" expansion_cutoff="<<ubfm::g_expansion_cutoff
        <<" epsilon=0"
        <<" batch_predict=0"
        <<" start=hirate/random alternating by pair, shared within pair"
@@ -1135,6 +1206,241 @@ void DescentSearcherLocal::search_descent(const uint32 simulation_num) {
     }
     g_search_call_total.fetch_add(1);
     g_search_leaf_total.fetch_add(static_cast<long long>(i));
+}
+
+
+// Descent 版 (2026-12-25 descent2): 1回の降下で最善の子を辿って
+// 終局・証明まで伸ばし、到達したら根へ minimax backup する。
+// これを展開予算 po の範囲で繰り返す (旧 evaluate_descent の
+// 「終局まで伸ばす」意味を保つ)。descent1 は po を8経路で分け合った
+// ため po50 では各経路が数手しか伸びず終局信号が入らなかった。
+// 展開時の子局面評価は predict_batch_leaves 経由で、自己対局では
+// BatchPredictor が12ワーカー分を集約するのでバッチ効率は保たれる。
+// 決着局面も含め全ノードを記録対象にする (配分は学習側で制御する)。
+void DescentSearcherLocal::search_descent_batched(const uint32 simulation_num) {
+    uint32 expansions = 0;
+    uint32 descents = 0;
+    uint32 terminal_descents = 0;
+    while (expansions < simulation_num && !this->root_node()->is_resolved()) {
+        if (descents > 0 && this->interrupt_descent(expansions, simulation_num)) break;
+        std::vector<ubfm::Node*> path;
+        auto *node = this->root_node();
+        bool reached_terminal = false;
+        while (true) {
+            path.push_back(node);
+            node->vl++;
+            if (node->pos.is_draw()) {
+                node->w = nn::NNScore(0.0);
+                node->state = ubfm::NodeState::NodeDraw;
+                reached_terminal = true;
+                break;
+            }
+            if (node->pos.is_lose()) {
+                node->w = ubfm::score_lose(node->ply);
+                node->state = ubfm::NodeState::NodeLose;
+                reached_terminal = true;
+                break;
+            }
+            if (node->is_resolved()) {
+                reached_terminal = true;
+                break;
+            }
+            if (node->is_terminal()) {
+                if (expansions >= simulation_num) break;
+                this->expand(node);
+                ubfm::VLLeafInfo info;
+                info.leaf = node;
+                info.path = path;
+                info.needs_predict = true;
+                std::vector<ubfm::VLLeafInfo> leaves;
+                leaves.push_back(std::move(info));
+                this->predict_batch_leaves(leaves);
+                expansions++;
+                this->update_node(node);
+                if (node->is_resolved()) {
+                    reached_terminal = true;
+                    break;
+                }
+            }
+            auto *next = this->next_child_vl(node);
+            if (next == nullptr) {
+                reached_terminal = node->is_resolved();
+                break;
+            }
+            node = next;
+            if (path.size() >= 512) break;
+        }
+        for (auto *n : path) {
+            n->vl--;
+            n->n++;
+        }
+        for (int i = static_cast<int>(path.size()) - 1; i >= 0; i--) {
+            auto *n = path[static_cast<size_t>(i)];
+            if (n->child_len > 0) this->update_node(n);
+        }
+        descents++;
+        if (reached_terminal) terminal_descents++;
+    }
+    g_search_call_total.fetch_add(1);
+    g_search_leaf_total.fetch_add(static_cast<long long>(expansions));
+    g_descent_path_total.fetch_add(static_cast<long long>(descents));
+    g_descent_terminal_total.fetch_add(static_cast<long long>(terminal_descents));
+}
+
+// PUCT (2026-12-15): 1 シミュレーション = 葉1つの展開で、po の意味は
+// UBFM と同じ。展開時の全子一括評価・詰み判定・証明伝播 (update_node)
+// も UBFM と共通で、差は降下選択 (PUCT) と backup (平均) だけ。
+// 逐次実行 (仮想損失バッチなし) なので決定的。
+void DescentSearcherLocal::search_puct(const uint32 simulation_num) {
+    auto i = 0u;
+    for (;;) {
+        if (this->interrupt_descent(i, simulation_num)) break;
+        auto info = this->select_leaf_puct(this->root_node());
+        std::vector<ubfm::VLLeafInfo> leaves;
+        leaves.push_back(std::move(info));
+        this->predict_batch_leaves(leaves);
+        this->backup_puct(leaves[0]);
+        i += 1;
+    }
+    g_search_call_total.fetch_add(1);
+    g_search_leaf_total.fetch_add(static_cast<long long>(i));
+}
+
+ubfm::VLLeafInfo DescentSearcherLocal::select_leaf_puct(ubfm::Node *root) {
+    ubfm::VLLeafInfo info;
+    info.needs_predict = false;
+    auto *node = root;
+    while (true) {
+        info.path.push_back(node);
+        node->vl++;
+        if (node->pos.is_draw()) {
+            node->w = nn::NNScore(0.0);
+            node->state = ubfm::NodeState::NodeDraw;
+            info.leaf = node;
+            return info;
+        }
+        if (node->pos.is_lose()) {
+            node->w = ubfm::score_lose(node->ply);
+            node->state = ubfm::NodeState::NodeLose;
+            info.leaf = node;
+            return info;
+        }
+        if (node->is_resolved()) {
+            info.leaf = node;
+            return info;
+        }
+        if (node->is_terminal()) {
+            this->expand(node);
+            info.needs_predict = true;
+            info.leaf = node;
+            return info;
+        }
+        // PUCT 選択: Q + c_puct * prior * sqrt(親の訪問数) / (1 + 子の訪問数)
+        // Q は親視点。未訪問の子は初期評価 -init_w を Q とする (FPU)。
+        long long visit_sum = 0;
+        REP(j, node->child_len) {
+            visit_sum += node->child(j)->n;
+        }
+        const double sqrt_parent = std::sqrt(
+            static_cast<double>(std::max<long long>(visit_sum, 1)));
+        ubfm::Node *best_child = nullptr;
+        double best_score = -1e100;
+        REP(j, node->child_len) {
+            auto *child = node->child(j);
+            double q;
+            if (child->is_resolved()) {
+                if (child->is_lose()) {
+                    q = -static_cast<double>(child->w);  // 相手の負け確定
+                } else if (child->is_win()) {
+                    continue;  // 相手の勝ち確定は選ばない
+                } else {
+                    q = 0.0;  // 引き分け確定
+                }
+            } else if (child->q_n > 0) {
+                q = -(child->q_sum / static_cast<double>(child->q_n));
+            } else {
+                q = -static_cast<double>(child->init_w);
+            }
+            // 証明済みの子は値が確定しているので探索ボーナスなし。
+            const double u = child->is_resolved() ? 0.0
+                : this->c_puct * child->prior * sqrt_parent
+                      / (1.0 + static_cast<double>(child->n));
+            const double score = q + u;
+            if (score > best_score) {
+                best_score = score;
+                best_child = child;
+            }
+        }
+        if (best_child == nullptr) {
+            // 全子が相手の勝ち確定 (update_node で解決済みのはずだが念のため)
+            info.leaf = node;
+            return info;
+        }
+        node = best_child;
+    }
+}
+
+void DescentSearcherLocal::backup_puct(ubfm::VLLeafInfo &info) {
+    auto *leaf = info.leaf;
+    double value;
+    if (info.needs_predict) {
+        // 展開した葉の値 = 1手先読みのミニマックス値 (UBFM の初期値と同じ)。
+        // 子の証明状態もここで葉へ伝播する。
+        this->update_node(leaf);
+        value = static_cast<double>(leaf->w);
+    } else {
+        value = static_cast<double>(leaf->w);
+    }
+    // 平均 backup: 葉から根へ符号を反転しながら q_sum へ加える。
+    double cur = value;
+    for (int idx = static_cast<int>(info.path.size()) - 1; idx >= 0; idx--) {
+        auto *node = info.path[static_cast<size_t>(idx)];
+        node->vl--;
+        node->n++;
+        node->q_sum += cur;
+        node->q_n++;
+        cur = -cur;
+    }
+    // 証明伝播と w (ミニマックス値) の維持は UBFM と共通。
+    for (int idx = static_cast<int>(info.path.size()) - 1; idx >= 0; idx--) {
+        auto *node = info.path[static_cast<size_t>(idx)];
+        if (node->child_len > 0 && node != leaf) {
+            this->update_node(node);
+        }
+    }
+}
+
+ubfm::Node *DescentSearcherLocal::choice_best_move_puct() {
+    // 証明勝ち (子の負け確定) があればそれ。なければ訪問回数最大、
+    // 同点は Q (親視点) 最大。AlphaZero / dlshogi と同じ選び方。
+    ubfm::Node *best_child = nullptr;
+    int best_n = -1;
+    double best_q = -1e100;
+    REP(j, this->root_node()->child_len) {
+        auto *child = this->root_node()->child(j);
+        if (child->is_resolved() && child->is_lose()) {
+            best_child = child;
+            break;
+        }
+        if (child->is_resolved() && child->is_win()) {
+            continue;
+        }
+        const double q = (child->q_n > 0)
+            ? -(child->q_sum / static_cast<double>(child->q_n))
+            : -static_cast<double>(child->init_w);
+        if (child->n > best_n
+                || (child->n == best_n && q > best_q)) {
+            best_child = child;
+            best_n = child->n;
+            best_q = q;
+        }
+    }
+    if (best_child == nullptr) {
+        // 全子が相手の勝ち確定なら最初の子 (何を指しても負け)
+        best_child = this->root_node()->child(0);
+    }
+    this->root_node()->best_move = best_child->parent_move;
+    return best_child;
 }
 
 void DescentSearcherLocal::evaluate_descent(ubfm::Node *node) {
@@ -1254,7 +1560,11 @@ void DescentSearcherLocal::add_replay_buffer(ubfm::Node *node, const int depth) 
 
 Move DescentSearcherLocal::execute_descent(game::Position &pos) {
     this->root_node()->pos = pos;
-    this->search_descent(this->po_num);
+    if (this->kind == SearchKind::DESCENT) {
+        this->search_descent_batched(this->po_num);
+    } else {
+        this->search_descent(this->po_num);
+    }
     this->choice_best_move_e_greedy();
     if (USE_DESCENT) {
         this->add_replay_buffer(this->root_node(), 0);
@@ -1525,6 +1835,7 @@ void DescentSearcherLocal::selfplay() {
                 break;
             }
             this->po_num = g_selfplay_po;
+            this->kind = g_selfplay_kind;
 
             auto best_move = execute_descent(pos);
 

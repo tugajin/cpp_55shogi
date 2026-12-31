@@ -1,4 +1,4 @@
-# 最小の学習スクリプト (55将棋用, 2026-11-26 v1 / 2026-11-28 v2 / 2026-11-29 v3 / 2026-11-29 v4 / 2026-12-04 v5 / 2026-12-05 v6 / 2026-12-12 v7)
+# 最小の学習スクリプト (55将棋用, 2026-11-26 v1 / 2026-11-28 v2 / 2026-11-29 v3 / 2026-11-29 v4 / 2026-12-04 v5 / 2026-12-05 v6 / 2026-12-12 v7 / 2026-12-13 v8)
 # data/selfplay_*.json のレコード {p: SFEN, s: 探索値, r: 結果, d: 深さ(任意)}
 # を読み、どうぶつ版 train_arm.py と同じ損失
 #   loss = lam * Σ(out - s)^2 + (1 - lam) * Σ(mask * (out - r)^2)
@@ -55,6 +55,12 @@
 #   リストではなく SFEN の連結バイト列 + NumPy 配列で保持し
 #   (ワーカー間で共有され複製が起きにくい)、--num-workers で
 #   ワーカー数を指定できるようにした (既定 4)。
+#
+# v8 の変更点 (利き特徴):
+#   --feat-channels 84 で利き特徴つき84ch入力で学習する (既定42)。
+#   gamelibs の feature() は常に84ch返し、先頭42chが従来特徴。
+#   42ch学習では先頭42chだけを使うので、同じ gamelibs で両条件を
+#   学習でき、差は利き特徴の有無だけになる。
 #
 # 使い方:
 #   python3 train_network.py [--epochs 20] [--lam 0.5] [--init model/best_single.h5]
@@ -120,7 +126,8 @@ def load_records(pattern, include_drawn, max_depth, tree, anchor_min_abs_s=0.99,
 class SfenDataset(Dataset):
     # rows は (p, s, r, r_mask) のタプル列。保持形式はメモリ節約のため
     # SFEN 連結バイト列 + オフセット配列 + float32 配列に変換する。
-    def __init__(self, rows):
+    def __init__(self, rows, feat_channels=42):
+        self.feat_channels = feat_channels
         blob = bytearray()
         offsets = np.empty(len(rows) + 1, dtype=np.int64)
         self.s_arr = np.empty(len(rows), dtype=np.float32)
@@ -139,8 +146,10 @@ class SfenDataset(Dataset):
     def __getitem__(self, index):
         p = self.blob[self.offsets[index]:self.offsets[index + 1]].decode()
         state = State.from_sfen(p)
-        file, rank, channel = DN_INPUT_SHAPE
-        feature = np.array(state.feature()).reshape(channel, file, rank)
+        file, rank, _ = DN_INPUT_SHAPE
+        # feature() は84ch (利きつき)。先頭 feat_channels ch を使う
+        feature = np.array(state.feature()).reshape(84, file, rank)
+        feature = feature[:self.feat_channels]
         return feature, self.s_arr[index], self.r_arr[index], self.mask_arr[index]
 
     def __len__(self):
@@ -174,16 +183,18 @@ def main():
                     help="学習全体のシード (初期化・シャッフル・抽出)")
     ap.add_argument("--tree", action="store_true",
                     help="木学習モード: r=-99 のレコードを残し r 項をマスクする")
+    ap.add_argument("--feat-channels", type=int, default=42, choices=[42, 84],
+                    help="入力チャネル数 (42=従来, 84=利き特徴つき)")
     ap.add_argument("--num-workers", type=int, default=4,
                     help="DataLoader のワーカー数 (大規模プールでは増やしすぎるとメモリを圧迫する)")
     ap.add_argument("--data-glob", default="data/selfplay_*.json")
     ap.add_argument("--out-dir", default="model")
     args = ap.parse_args()
 
-    print("train_network.py 2026-12-12 v7 (compact dataset, --num-workers)")
+    print("train_network.py 2026-12-13 v8 (attack features, --feat-channels)")
     set_seed(args.seed)
     print(f"seed: {args.seed}")
-    print(f"max-depth: {args.max_depth}  max-abs-s: {args.max_abs_s}")
+    print(f"max-depth: {args.max_depth}  max-abs-s: {args.max_abs_s}  feat-channels: {args.feat_channels}")
     records, anchor_pool, n_value_dropped = load_records(
         args.data_glob, args.include_drawn, args.max_depth, args.tree,
         args.anchor_min_abs_s, args.max_abs_s)
@@ -206,7 +217,8 @@ def main():
         raise SystemExit("no records to train on")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = SingleNet(blocks=args.blocks, channels=args.channels, fcl=args.fcl)
+    model = SingleNet(blocks=args.blocks, channels=args.channels, fcl=args.fcl,
+                      in_channels=args.feat_channels)
     if args.init:
         model.load_state_dict(torch.load(args.init, map_location="cpu", weights_only=True))
         print(f"init from {args.init}")
@@ -215,7 +227,7 @@ def main():
 
     dl_generator = torch.Generator()
     dl_generator.manual_seed(args.seed)
-    dataset = SfenDataset(records)
+    dataset = SfenDataset(records, feat_channels=args.feat_channels)
     del records
     dataloader = DataLoader(dataset, batch_size=args.batch_size,
                             shuffle=True, generator=dl_generator,
@@ -258,10 +270,10 @@ def main():
     torch.save(model.state_dict(), h5)
     print(f"saved: {h5}")
 
-    # ONNX へも書き出す (C++ 側の入力契約: input (N,42,5,5) -> value (N,1))
+    # ONNX へも書き出す (C++ 側の入力契約: input (N,feat_channels,5,5) -> value (N,1))
     model_cpu = model.to("cpu")
     model_cpu.eval()
-    dummy = torch.zeros(1, DN_INPUT_SHAPE[2], DN_INPUT_SHAPE[0], DN_INPUT_SHAPE[1],
+    dummy = torch.zeros(1, args.feat_channels, DN_INPUT_SHAPE[0], DN_INPUT_SHAPE[1],
                         dtype=torch.float32)
     onnx_path = os.path.join(args.out_dir, "best_single.onnx")
     torch.onnx.export(

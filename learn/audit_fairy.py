@@ -1,4 +1,4 @@
-# Fairy ラベルによるモデル監査 (2026-12-10 v3.2: 表示を日本語表記に変更)
+# Fairy ラベルによるモデル監査 (2026-12-10 v3.2 / 2026-12-13 v3.3 利き特徴対応)
 # v3.1: OrtModel が CUDAExecutionProvider を優先し、使えたプロバイダを
 # 起動時に表示する。CUDA が無い環境では CPU に落ちる (従来どおり)。
 # v3.2: 画面表示を日本語の指標名に変更 (計算と JSON のキーは不変)。
@@ -120,9 +120,11 @@ def ply_band(ply):
             return name
     return "ply?"
 
+FEAT_CHANNELS = 42  # --feat-channels で 84 に切替 (利き特徴つきモデル用)
+
 def feat_array(state):
-    # train_network.py と同じ変換: feature() を (channel, file, rank) に
-    return np.array(state.feature(), dtype=np.float32).reshape(42, 5, 5)
+    # train_network.py と同じ変換: feature() は84ch返るので先頭を使う
+    return np.array(state.feature(), dtype=np.float32).reshape(84, 5, 5)[:FEAT_CHANNELS]
 
 
 class Acc:
@@ -187,11 +189,15 @@ def main():
     ap.add_argument("--cp-scale", type=float, default=0.00368208,
                     help="cp -> 勝率変換の logistic 係数 (Lichess 式)")
     ap.add_argument("--device", default=None)
+    ap.add_argument("--feat-channels", type=int, default=42, choices=[42, 84],
+                    help="入力チャネル数 (42=従来, 84=利き特徴つき。.onnx では形状から自動判定)")
     ap.add_argument("--blocks", type=int, default=3,
                     help="SingleNet のブロック数 (.h5 読込時、学習時と一致させる)")
     ap.add_argument("--channels", type=int, default=192)
     ap.add_argument("--fcl", type=int, default=256)
     args = ap.parse_args()
+    global FEAT_CHANNELS
+    FEAT_CHANNELS = args.feat_channels
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     labels = [json.loads(l) for l in open(args.labels) if l.strip()]
@@ -213,6 +219,12 @@ def main():
                 print(f"ONNXプロバイダ: {self.sess.get_providers()}",
                       flush=True)
                 self.iname = self.sess.get_inputs()[0].name
+                # 入力チャネル数 (42 or 84) を ONNX 形状から自動判定
+                global FEAT_CHANNELS
+                shape = self.sess.get_inputs()[0].shape
+                if len(shape) == 4 and isinstance(shape[1], int):
+                    FEAT_CHANNELS = shape[1]
+                print(f"入力チャネル数: {FEAT_CHANNELS}", flush=True)
 
             def to(self, *a, **k):
                 return self
@@ -229,6 +241,7 @@ def main():
         device = "cpu"
     else:
         model = SingleNet(blocks=args.blocks, channels=args.channels,
+                          in_channels=args.feat_channels,
                           fcl=args.fcl)
         model.load_state_dict(torch.load(args.model, map_location="cpu",
                                          weights_only=True))
